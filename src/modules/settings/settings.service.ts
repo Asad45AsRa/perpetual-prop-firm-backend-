@@ -47,6 +47,11 @@ export const SETTING_DEFAULTS = {
     latencyMaxAvgHoldSeconds: 30,
     latencyMinWinRatePct: 80,
     latencyMinCloses: 20,
+    // Duplicate order protection, switched on by an admin: an identical new order sent again within this many milliseconds
+    // is refused. 0 = off (the default), maximum 10000. A common value is 1500.
+    duplicateOrderWindowMs: 0,
+    // Email the trader when the account is closed by a risk rule or the challenge is passed
+    notifyTraderOnRiskEvents: true,
   },
   payout: {
     profitSplitPct: '80',

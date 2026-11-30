@@ -98,6 +98,12 @@ export async function tradingRoutes(app: FastifyInstance) {
     return service.getAccountRisk(req.user!.id, accountId);
   });
 
+  // Trading performance: win rate, profit factor, payoff, expectancy, streaks, daily net result and realized drawdown
+  app.get('/accounts/:accountId/performance', async (req) => {
+    const { accountId } = parse(accountParams, req.params);
+    return service.getAccountPerformance(req.user!.id, accountId);
+  });
+
   app.get('/accounts/:accountId', async (req) => {
     const { accountId } = parse(accountParams, req.params);
     return service.getAccountOverview(req.user!.id, accountId);
@@ -116,23 +122,28 @@ export async function tradingRoutes(app: FastifyInstance) {
       throw new ApiError(400, 'IDEMPOTENCY_KEY_REQUIRED', 'Send an Idempotency-Key header (1 to 64 characters) or clientOrderId with every order');
     }
 
-    const result = await service.placeOrder(req.user!.id, {
-      accountId,
-      symbol: body.symbol,
-      side: body.side,
-      type: body.type,
-      size: body.size ? new Decimal(body.size) : null,
-      closePosition: body.closePosition,
-      limitPrice: body.limitPrice ? new Decimal(body.limitPrice) : null,
-      triggerPrice: body.triggerPrice ? new Decimal(body.triggerPrice) : null,
-      leverage: body.leverage,
-      reduceOnly: body.reduceOnly,
-      postOnly: body.postOnly,
-      // The server clock sets the expiry time (GTC = never)
-      expiresAt: body.type === 'LIMIT' ? expiryToDate(body.expiry) : null,
-      positionSide: body.positionSide ?? null,
-      clientOrderId,
-    });
+    const result = await service.placeOrder(
+      req.user!.id,
+      {
+        accountId,
+        symbol: body.symbol,
+        side: body.side,
+        type: body.type,
+        size: body.size ? new Decimal(body.size) : null,
+        closePosition: body.closePosition,
+        limitPrice: body.limitPrice ? new Decimal(body.limitPrice) : null,
+        triggerPrice: body.triggerPrice ? new Decimal(body.triggerPrice) : null,
+        leverage: body.leverage,
+        reduceOnly: body.reduceOnly,
+        postOnly: body.postOnly,
+        // The server clock sets the expiry time (GTC = never)
+        expiresAt: body.type === 'LIMIT' ? expiryToDate(body.expiry) : null,
+        positionSide: body.positionSide ?? null,
+        clientOrderId,
+      },
+      // Duplicate order protection: an identical new order within the admin-set window is refused (risk.duplicateOrderWindowMs)
+      { guardDuplicates: true },
+    );
     return reply.status(result.duplicate ? 200 : 201).send(result);
   });
 
@@ -233,4 +244,3 @@ export async function tradingRoutes(app: FastifyInstance) {
     return service.listLedger(req.user!.id, accountId);
   });
 }
-

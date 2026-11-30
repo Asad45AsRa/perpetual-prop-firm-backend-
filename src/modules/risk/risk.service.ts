@@ -14,6 +14,9 @@ import { tradingEvents } from '../trading/trading-events';
 import { executeMarketOrder } from '../trading/trading.service';
 import { latestBreachEvent } from './breach-review.service';
 import { computeFloors, evaluateRisk, isTargetSettled, latestResetBoundary, reviewDeadlineOf, tradingDateOf, type RiskInput, type RiskResult } from './risk-rules';
+import { computePerformanceMetrics } from './performance-metrics';
+import { riskUsage } from './risk-guards';
+import { notifyRiskOutcomes } from './risk-notifications';
 
 
 // =====================================================================
@@ -379,20 +382,30 @@ export async function evaluateAccount(accountId: string) {
     else if (o.kind === 'MARGIN_CLOSE') logger.warn({ accountId }, 'Positions force-closed at the maintenance margin threshold');
     else logger.info({ accountId, fundedAccountId: o.fundedAccountId }, 'Challenge passed');
   }
+  // Tell the trader about a breach or a pass: best effort, after the commit, never blocks or fails the risk engine
+  void notifyRiskOutcomes(accountId, outcomes);
 }
 
+// Accounts evaluated at the same time by one monitor run (each evaluation is its own transaction with its own account lock)
+const MONITOR_CHUNK = 5;
+
 // Evaluates every active account that currently holds open positions.
+// The accounts are checked in small parallel groups, so a long list of accounts cannot make one run slower than the 2 second cycle.
 export async function runRiskMonitor() {
   const accounts = await prisma.tradingAccount.findMany({
     where: { status: 'ACTIVE', positions: { some: { size: { gt: 0 } } } },
     select: { id: true },
   });
-  for (const { id } of accounts) {
-    try {
-      await evaluateAccount(id);
-    } catch (err) {
-      logger.error({ err, accountId: id }, 'Risk evaluation failed');
-    }
+  for (let i = 0; i < accounts.length; i += MONITOR_CHUNK) {
+    await Promise.all(
+      accounts.slice(i, i + MONITOR_CHUNK).map(async ({ id }) => {
+        try {
+          await evaluateAccount(id);
+        } catch (err) {
+          logger.error({ err, accountId: id }, 'Risk evaluation failed');
+        }
+      }),
+    );
   }
 }
 
@@ -559,6 +572,7 @@ export async function getRiskStatus(accountId: string) {
   const snapshot = await prisma.$transaction((tx) => computeAccountSnapshot(tx, accountId));
   const exitFees = await estimateExitFees(prisma, snapshot);
   const r = evaluateRisk(riskInputOf(account, snapshot.equity, exitFees));
+  const usage = riskUsage({ dailyLoss: r.dailyLoss, dailyAllowance: r.dailyAllowance, drawdown: r.drawdown, drawdownLimit: r.drawdownLimit });
 
   const [totals, wins, losses, tradingDays] = await Promise.all([
     prisma.fill.aggregate({ where: { accountId }, _sum: { realizedPnl: true, fee: true }, _count: { _all: true } }),
@@ -616,6 +630,15 @@ export async function getRiskStatus(accountId: string) {
     effectiveFloor: r.effectiveFloor.toString(),
     bindingRule: r.bindingRule,
     riskRoom: r.riskRoom.toString(),
+    // How much of the daily and static loss allowances is used (0 to 100) and the level of it:
+    // SAFE, CAUTION (50), WARNING (75), CRITICAL (90) or BREACHED (100, the equity reached a floor)
+    usage: {
+      level: usage.level,
+      usedPct: usage.usedPct.toFixed(2),
+      dailyUsedPct: usage.dailyUsedPct.toFixed(2),
+      staticUsedPct: usage.staticUsedPct.toFixed(2),
+      bindingRule: usage.binding,
+    },
     profitTarget: {
       enabled: r.targetEnabled,
       ratePct: toD(account.plan.profitTargetPct).toString(),
@@ -653,5 +676,35 @@ export async function getRiskStatus(accountId: string) {
       winRatePct: closes > 0 ? new Decimal(wins).div(closes).mul(100).toFixed(2) : null,
       tradingDays,
     },
+  };
+}
+
+// ----------------------------- performance report -----------------------------
+
+// Newest fills used for the statistics. Older fills are left out (and flagged in the result), so one request stays cheap.
+const PERFORMANCE_FILL_CAP = 5000;
+
+// Trading performance of one account (GET /trading/accounts/:accountId/performance): win rate, profit factor, payoff,
+// expectancy, streaks, daily net result and the realized drawdown. Every figure is computed from the fills, net of fees.
+export async function getPerformanceReport(accountId: string) {
+  const account = await prisma.tradingAccount.findUniqueOrThrow({ where: { id: accountId }, select: { stage: true, status: true, startingBalance: true } });
+  const [rows, totalFills] = await Promise.all([
+    prisma.fill.findMany({ where: { accountId }, orderBy: { createdAt: 'desc' }, take: PERFORMANCE_FILL_CAP, select: { createdAt: true, realizedPnl: true, fee: true } }),
+    prisma.fill.count({ where: { accountId } }),
+  ]);
+  // Oldest first, so the streaks and the cumulative result follow the real order of the trades
+  const points = rows.reverse().map((f) => ({ at: f.createdAt.getTime(), realizedPnl: toD(f.realizedPnl), fee: toD(f.fee) }));
+  const metrics = computePerformanceMetrics(points, toD(account.startingBalance));
+
+  return {
+    accountId,
+    stage: account.stage,
+    status: account.status,
+    asOf: new Date().toISOString(),
+    // Fills used. When truncated is true the figures cover the newest fills only (the cumulative and drawdown figures start there).
+    sampledFills: points.length,
+    totalFills,
+    truncated: totalFills > points.length,
+    ...metrics,
   };
 }

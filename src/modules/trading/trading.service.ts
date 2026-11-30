@@ -5,10 +5,11 @@ import { ApiError } from '../../utils/api-error';
 import { Decimal, toD } from '../../utils/decimal';
 import { recordHedgeAttempt } from '../risk/abuse.service';
 import { getBreachReview, requestBreachReview } from '../risk/breach-review.service';
-import { evaluateAccount, getRiskStatus, listRiskEvents } from '../risk/risk.service';
+import { evaluateAccount, getPerformanceReport, getRiskStatus, listRiskEvents } from '../risk/risk.service';
 import { computeAccountSnapshot, presentAccountOverview } from './account-snapshot';
 import { ACTIVE_STATUSES, cancelOrderRow, lockAccount, submitOrder, type OrderParams, type PriceInput } from './order-engine';
 import { previewOrder, type PreviewInput } from './order-preview';
+import { assertOrderSafety } from './order-safety';
 import { tradingEvents } from './trading-events';
 
 // =====================================================================
@@ -43,12 +44,25 @@ async function assertOwner(userId: string, accountId: string) {
   return account;
 }
 
+// Extra protection of the public order endpoint (see order-safety.ts)
+export interface PlaceOrderOptions {
+  // Refuse an identical new order that arrives again within the duplicate window (admin setting risk.duplicateOrderWindowMs)
+  guardDuplicates?: boolean;
+}
+
 // Runs one order in a transaction, then re-checks the risk rules.
-async function runOrder(userId: string, params: OrderParams) {
+async function runOrder(userId: string, params: OrderParams, options: PlaceOrderOptions = {}) {
   await assertOwner(userId, params.accountId);
   let result: Awaited<ReturnType<typeof submitOrder>>;
   try {
-    result = await prisma.$transaction((tx) => submitOrder(tx, params), { timeout: 10_000, maxWait: 5_000 });
+    // The safety check runs first, under the same account lock as the engine (idempotency key reuse, duplicate burst)
+    result = await prisma.$transaction(
+      async (tx) => {
+        await assertOrderSafety(tx, params, { guardDuplicates: !!options.guardDuplicates });
+        return submitOrder(tx, params);
+      },
+      { timeout: 10_000, maxWait: 5_000 },
+    );
   } catch (err) {
     // A blocked hedge between the trader's own accounts is kept as a flag for staff review (written outside the rolled back transaction)
     if (err instanceof ApiError && err.code === 'CROSS_ACCOUNT_HEDGE') {
@@ -69,8 +83,8 @@ async function runOrder(userId: string, params: OrderParams) {
 }
 
 // Public entry point used by the trading routes.
-export function placeOrder(userId: string, input: Omit<OrderParams, 'force' | 'priceOverride' | 'replaceOrderId'>) {
-  return runOrder(userId, input);
+export function placeOrder(userId: string, input: Omit<OrderParams, 'force' | 'priceOverride' | 'replaceOrderId'>, options: PlaceOrderOptions = {}) {
+  return runOrder(userId, input, options);
 }
 
 // Modify = place the replacement (fully validated) and cancel the old order in one transaction.
@@ -243,6 +257,12 @@ export async function listMyAccounts(userId: string) {
 export async function getAccountRisk(userId: string, accountId: string) {
   await assertOwner(userId, accountId);
   return getRiskStatus(accountId);
+}
+
+// Trading performance: win rate, profit factor, expectancy, streaks, daily net result and realized drawdown.
+export async function getAccountPerformance(userId: string, accountId: string) {
+  await assertOwner(userId, accountId);
+  return getPerformanceReport(accountId);
 }
 
 // Paginated risk and breach history of the account (newest first).

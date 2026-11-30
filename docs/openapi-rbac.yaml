@@ -1,11 +1,22 @@
+# FILE: docs/openapi-rbac.yaml
 openapi: 3.0.3
 info:
   title: Perpetual Prop Firm API - Auth, RBAC, Markets & Trading
-  version: 2.5.0
+  version: 2.6.0
   description: |
     **Scope now: authentication, RBAC, Hyperliquid market data, the trading engine and admin market management.**
     Payments, payouts, affiliate and the other admin feature endpoints are still left out of this file (kept commented
     at the bottom) and will be documented when they are wired.
+
+    ### What is new in 2.6.0 (account-level trading safety, risk usage, performance report)
+    - **Idempotency key reuse is refused:** an `Idempotency-Key` / `clientOrderId` that already belongs to an order may only be retried with the SAME order.
+      A different order under the same key returns HTTP 409 `IDEMPOTENCY_KEY_REUSED` (`details.differingFields`). A genuine retry is unchanged (HTTP 200, `duplicate: true`).
+    - **Duplicate order protection (admin switch, OFF by default):** with setting `risk.duplicateOrderWindowMs` above 0 (for example 1500), an identical new order sent again
+      inside that window is refused with HTTP 422 `DUPLICATE_ORDER` (`details.retryAfterMs`). Reduce-only orders, TP / SL and order modifications are exempt.
+    - **`GET /trading/accounts/{accountId}/risk` has a new `usage` object:** how much of the daily and static loss allowance is used and its level
+      (`SAFE`, `CAUTION` 50, `WARNING` 75, `CRITICAL` 90, `BREACHED` 100).
+    - **New `GET /trading/accounts/{accountId}/performance`:** win rate, profit factor, payoff, expectancy, streaks, daily net result and realized drawdown.
+    - **Trader emails:** an email is sent when the account is closed by a risk rule and when the challenge is passed (setting `risk.notifyTraderOnRiskEvents`).
 
     ### What is new in 2.5.0 (Risk Engine specification v1.1, 25 Nov 2026; protection against harmful trading)
     - **Rule versions:** a rule change on a plan that accounts or purchases already use (`PATCH /admin/plans/{id}`) creates a NEW plan row
@@ -139,6 +150,8 @@ info:
     `ORDER_ALREADY_FILLED`, `ORDER_NOT_ACTIVE`, `WOULD_BREACH` (the entry fee would take the equity to the daily / static floor), and `NO_PRICE` (no price/book received yet for a market).
     `CROSS_ACCOUNT_HEDGE` (another account of the same trader holds the opposite side of this market).
     `IDEMPOTENCY_KEY_REQUIRED` is returned with HTTP **400** (an order without `Idempotency-Key` / `clientOrderId`).
+    `IDEMPOTENCY_KEY_REUSED` is returned with HTTP **409** (the key already belongs to a different order; `details.differingFields`).
+    `DUPLICATE_ORDER` (HTTP 422) only when an admin set `risk.duplicateOrderWindowMs` above 0 (`details.retryAfterMs`).
     `ORDER_RATE_LIMIT` is returned with HTTP **429** (more than 5 exposure-increasing orders per second or 120 per minute for one account).
 
     ## Market data WebSocket
@@ -909,6 +922,15 @@ components:
         effectiveFloor: { type: string, description: The higher of the two floors. }
         bindingRule: { type: string, enum: [DAILY_LOSS, MAX_DRAWDOWN] }
         riskRoom: { type: string, description: Equity minus the effective floor. }
+        usage:
+          type: object
+          description: How much of the loss allowances is used. 100 means the equity reached a floor (hard breach).
+          properties:
+            level: { type: string, enum: [SAFE, CAUTION, WARNING, CRITICAL, BREACHED], description: 'CAUTION from 50, WARNING from 75, CRITICAL from 90, BREACHED at 100 percent used.' }
+            usedPct: { type: string, description: 'The larger of the two, 0 to 100.', example: '54.53' }
+            dailyUsedPct: { type: string }
+            staticUsedPct: { type: string }
+            bindingRule: { type: string, enum: [DAILY_LOSS, MAX_DRAWDOWN] }
         profitTarget:
           type: object
           description: Only meaningful when `enabled` is true (challenge stage with a target above zero).
@@ -988,6 +1010,57 @@ components:
         reviewedAt: { type: string, format: date-time, nullable: true }
         reviewNote: { type: string, nullable: true }
         createdAt: { type: string, format: date-time }
+    PerformanceReport:
+      type: object
+      description: |
+        Computed from the fills of the account, net of fees. A close is a fill that realized a profit or a loss. Profit factor and payoff use gross realized amounts.
+        Daily and drawdown figures use the net result of every fill (realized PnL minus fee); payouts are never part of them.
+      properties:
+        accountId: { type: string, format: uuid }
+        stage: { type: string, enum: [CHALLENGE, FUNDED] }
+        status: { type: string, enum: [ACTIVE, PASSED, BREACHED, DISABLED] }
+        asOf: { type: string, format: date-time }
+        sampledFills: { type: integer, description: Fills used (the newest 5000 at most). }
+        totalFills: { type: integer }
+        truncated: { type: boolean, description: 'true = the figures cover the newest fills only.' }
+        fills: { type: integer }
+        closes: { type: integer }
+        wins: { type: integer }
+        losses: { type: integer }
+        winRatePct: { type: string, nullable: true }
+        grossProfit: { type: string }
+        grossLoss: { type: string, description: Positive magnitude. }
+        profitFactor: { type: string, nullable: true, description: 'null while there is no loss.' }
+        averageWin: { type: string, nullable: true }
+        averageLoss: { type: string, nullable: true, description: Positive magnitude. }
+        payoffRatio: { type: string, nullable: true }
+        expectancy: { type: string, nullable: true, description: 'Average of realized PnL minus the closing fee, per close.' }
+        largestWin: { type: string }
+        largestLoss: { type: string, description: Positive magnitude. }
+        maxConsecutiveWins: { type: integer }
+        maxConsecutiveLosses: { type: integer }
+        currentStreak:
+          type: object
+          properties:
+            type: { type: string, enum: [WIN, LOSS, NONE] }
+            length: { type: integer }
+        totalFees: { type: string }
+        netRealizedPnl: { type: string }
+        maxRealizedDrawdown: { type: string, description: Largest fall of the cumulative net result from its own peak. }
+        maxRealizedDrawdownPct: { type: string, nullable: true, description: In percent of the starting balance. }
+        tradingDays: { type: integer }
+        profitableDays: { type: integer }
+        bestDay: { type: object, nullable: true, properties: { date: { type: string }, net: { type: string } } }
+        worstDay: { type: object, nullable: true, properties: { date: { type: string }, net: { type: string } } }
+        daily:
+          type: array
+          items:
+            type: object
+            properties:
+              date: { type: string, example: '2026-11-30', description: UTC date. }
+              net: { type: string }
+              fills: { type: integer }
+              cumulative: { type: string }
     ClosePositionRequest:
       type: object
       properties:
@@ -1977,6 +2050,18 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/trading/accounts/{accountId}/performance:
+    get:
+      tags: [Trading]
+      summary: Trading performance (win rate, profit factor, expectancy, streaks, daily net result, realized drawdown)
+      security: [{ customerCookie: [] }]
+      x-rbac: portal:TRADER + ownership
+      parameters: [{ $ref: '#/components/parameters/AccountIdParam' }]
+      responses:
+        '200': { description: Performance report, content: { application/json: { schema: { $ref: '#/components/schemas/PerformanceReport' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /api/v1/trading/accounts/{accountId}/orders/preview:
     post:
       tags: [Trading]
@@ -2011,6 +2096,8 @@ paths:
         Idempotent: an `Idempotency-Key` header (1 to 64 chars) or `clientOrderId` in the body is REQUIRED (HTTP 400 `IDEMPOTENCY_KEY_REQUIRED` without one). A replay returns HTTP 200
         with `duplicate: true` and the original order and fills, even when the account was locked in the meantime; a new order returns 201. Limited to 30 writes per second per user.
         An opening order is rejected with `WOULD_BREACH` when its entry fee would take the equity to the daily / static loss floor.
+        Reusing a key for a DIFFERENT order returns 409 `IDEMPOTENCY_KEY_REUSED`. When an admin sets `risk.duplicateOrderWindowMs` above 0, an identical new order inside that window
+        is refused with 422 `DUPLICATE_ORDER` (`details.retryAfterMs`).
         Execution follows the spec: the server mark is the fill price (see PlaceOrderRequest). Fills are posted through the ledger (`REALIZED_PNL`, `FEE`)
         and risk rules are re-checked right after a trade.
         Limits: 50 pending opening orders, 20 open positions (one net position per symbol), 10 exit orders per position, minimum order value and lot / tick grid,
@@ -2036,6 +2123,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: 'IDEMPOTENCY_KEY_REUSED: the key already belongs to a different order (`details.differingFields`).', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
         '422': { $ref: '#/components/responses/Unprocessable' }
         '429': { $ref: '#/components/responses/RateLimited' }
     get:
