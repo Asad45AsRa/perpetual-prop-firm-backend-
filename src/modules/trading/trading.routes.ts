@@ -239,6 +239,12 @@ export async function tradingRoutes(app: FastifyInstance) {
     return service.listFills(req.user!.id, accountId);
   });
 
+  // Funding history for the terminal's "Funding history" tab
+  app.get('/accounts/:accountId/funding', async (req) => {
+    const { accountId } = parse(accountParams, req.params);
+    return service.listFundingPayments(req.user!.id, accountId);
+  });
+
   app.get('/accounts/:accountId/ledger', async (req) => {
     const { accountId } = parse(accountParams, req.params);
     return service.listLedger(req.user!.id, accountId);

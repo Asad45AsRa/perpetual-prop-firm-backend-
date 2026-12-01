@@ -321,3 +321,25 @@ export async function listLedger(userId: string, accountId: string, limit = 100)
   await assertOwner(userId, accountId);
   return prisma.ledgerEntry.findMany({ where: { accountId }, orderBy: { createdAt: 'desc' }, take: limit });
 }
+
+// Funding charged or credited to the account, newest first (hourly rows). Amount: negative = paid, positive = received.
+export async function listFundingPayments(userId: string, accountId: string, limit = 100) {
+  await assertOwner(userId, accountId);
+  const rows = await prisma.fundingPayment.findMany({
+    where: { accountId, appliedAt: { not: null } },
+    include: { market: { select: { symbol: true } } },
+    orderBy: { hourStart: 'desc' },
+    take: limit,
+  });
+  return {
+    payments: rows.map((r) => ({
+      id: r.id,
+      symbol: r.market.symbol,
+      side: r.side,
+      size: r.size.toString(),
+      rate: r.rate?.toString() ?? null,
+      amount: r.amount?.toString() ?? null,
+      time: r.hourStart.toISOString(),
+    })),
+  };
+}
