@@ -1,5 +1,5 @@
 import { buildApp } from './app';
-import { env } from './config/env';
+import { env, fixedLoginCode } from './config/env';
 import { logger } from './config/logger';
 import { prisma } from './config/prisma';
 import { startJobs, stopJobs } from './jobs';
@@ -19,6 +19,7 @@ async function main() {
 
   const app = await buildApp();
   await app.listen({ port: env.PORT, host: env.HOST });
+  if (fixedLoginCode) logger.warn(`FIXED_LOGIN_CODE is ON: every customer sign-in code is ${fixedLoginCode} (testing only, never in production)`);
 
   if (env.ENABLE_JOBS) startJobs();
 

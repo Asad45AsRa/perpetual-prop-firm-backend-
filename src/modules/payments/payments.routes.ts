@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { env } from '../../config/env';
+import { env, isProd } from '../../config/env';
 import { prisma } from '../../config/prisma';
 import { requirePortal } from '../../middleware/auth';
 import { ApiError } from '../../utils/api-error';
@@ -15,6 +15,13 @@ export async function paymentRoutes(app: FastifyInstance) {
   });
 
   app.get('/purchases', { preHandler: requirePortal('TRADER') }, async (req) => service.listMyPurchases(req.user!.id));
+
+  // Free $100K test challenge for local / staging testing. Not available in production.
+  app.post('/test-challenge', { preHandler: requirePortal('TRADER') }, async (req, reply) => {
+    if (isProd) throw ApiError.notFound('Route not found');
+    const { account, created } = await service.grantTestChallenge(req.user!.id);
+    return reply.status(created ? 201 : 200).send(account);
+  });
 
   // Plisio webhook (public URL, protected by signature + server-side re-check)
   app.post('/plisio/callback', async (req) => {

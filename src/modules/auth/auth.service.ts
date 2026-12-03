@@ -1,7 +1,7 @@
 import { createHmac, randomInt, timingSafeEqual } from 'crypto';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { Portal, Prisma, User } from '@prisma/client';
-import { env } from '../../config/env';
+import { env, fixedLoginCode } from '../../config/env';
 import { prisma } from '../../config/prisma';
 import { ApiError } from '../../utils/api-error';
 import { generateReferralCode } from '../../utils/crypto';
@@ -56,7 +56,8 @@ async function issueCode(emailAddr: string, meta: SignupMeta) {
   // Staff, suspended and deleted accounts never get a customer code. Same response, so emails are not revealed.
   const allowed = !existing || (existing.role === 'USER' && existing.isActive && !existing.deletedAt);
 
-  const code = String(randomInt(0, 1_000_000)).padStart(6, '0');
+  // Testing: FIXED_LOGIN_CODE (never in production) makes every code the same, e.g. 654321.
+  const code = fixedLoginCode ?? String(randomInt(0, 1_000_000)).padStart(6, '0');
   await prisma.loginCode.create({
     data: { email: emailAddr, codeHash: hashCode(emailAddr, code), meta: meta as unknown as Prisma.InputJsonValue, expiresAt: new Date(Date.now() + CODE_TTL_MS) },
   });

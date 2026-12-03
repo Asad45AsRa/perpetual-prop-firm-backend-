@@ -36,6 +36,10 @@ const schema = z.object({
   // Google sign-in (Google Identity Services client id). Empty = Google sign-in disabled.
   GOOGLE_CLIENT_ID: z.string().optional().default(''),
 
+  // TESTING ONLY: every customer sign-in code is this value (e.g. 654321) instead of a random one.
+  // Anyone could sign in as anyone with it, so it is ignored in production (see fixedLoginCode below).
+  FIXED_LOGIN_CODE: z.string().regex(/^\d{6}$/, 'FIXED_LOGIN_CODE must be 6 digits').optional(),
+
   FRONTEND_URL: z.string().url(),
   CORS_ORIGINS: z.string().default('http://localhost:3000'),
 
@@ -95,6 +99,8 @@ if (!parsed.success) {
 
 export const env = parsed.data;
 export const isProd = env.APP_ENV === 'production';
+// Never in production, whatever the env says.
+export const fixedLoginCode = isProd ? undefined : env.FIXED_LOGIN_CODE;
 export const launchSymbols = env.LAUNCH_SYMBOLS.split(',')
   .map((s) => s.trim().toUpperCase())
   .filter(Boolean);

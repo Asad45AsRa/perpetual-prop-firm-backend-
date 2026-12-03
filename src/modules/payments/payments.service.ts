@@ -60,6 +60,30 @@ export async function syncPurchaseWithPlisio(purchaseId: string) {
   }
 }
 
+// Test challenge (never in production, see the route): gives the user a challenge account without a payment,
+// through the same activation as a paid purchase (same rule snapshot, deposit and email). One per user:
+// calling again returns the existing account.
+export const TEST_CHALLENGE_SIZE = 100_000;
+
+export async function grantTestChallenge(userId: string) {
+  const existing = await prisma.tradingAccount.findFirst({
+    where: { userId, purchase: { amount: 0 } },
+    include: { plan: { select: { name: true } } },
+  });
+  if (existing) return { account: existing, created: false };
+
+  const plan = await prisma.plan.findFirst({ where: { accountSize: TEST_CHALLENGE_SIZE, isActive: true } });
+  if (!plan) throw ApiError.notFound(`No active $${TEST_CHALLENGE_SIZE / 1000}K plan to create a test challenge from`);
+
+  // A $0 purchase marks the account as a test challenge (and keeps purchaseId unique per account)
+  const purchase = await prisma.purchase.create({ data: { userId, planId: plan.id, amount: 0, currency: 'USD' } });
+  await activatePurchase(purchase.id);
+  await audit({ actorId: userId, action: 'payment.test_challenge', entity: 'Purchase', entityId: purchase.id });
+
+  const account = await prisma.tradingAccount.findUniqueOrThrow({ where: { purchaseId: purchase.id }, include: { plan: { select: { name: true } } } });
+  return { account, created: true };
+}
+
 // Marks the purchase paid and creates the trading account, exactly once.
 async function activatePurchase(purchaseId: string) {
   const created = await prisma.$transaction(async (tx) => {

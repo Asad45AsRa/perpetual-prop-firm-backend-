@@ -11,6 +11,7 @@ export async function createCommissionForPurchase(tx: Tx, purchaseId: string) {
   });
   const affiliateId = purchase.user.referredById;
   if (!affiliateId || affiliateId === purchase.userId) return; // basic fraud check
+  if (toD(purchase.amount).lte(0)) return; // free (test) challenges earn no commission
 
   const existing = await tx.commission.findUnique({ where: { purchaseId } });
   if (existing) return;

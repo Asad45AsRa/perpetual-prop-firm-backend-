@@ -10,3 +10,5 @@ process.env.PUBLIC_API_URL = process.env.PUBLIC_API_URL ?? 'http://localhost:400
 process.env.LOG_LEVEL = process.env.LOG_LEVEL ?? 'fatal';
 process.env.STALE_PRICE_MS = process.env.STALE_PRICE_MS ?? '5000';
 process.env.STALE_MARK_MS = process.env.STALE_MARK_MS ?? '10000';
+// Pinned (not ??): tests check the real 2 s book rule even when a local .env relaxes it for a slow network.
+process.env.STALE_BOOK_MS = '2000';
