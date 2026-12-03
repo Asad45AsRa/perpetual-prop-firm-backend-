@@ -5,6 +5,7 @@ import { prisma } from '../../config/prisma';
 import { requirePortal } from '../../middleware/auth';
 import { priceFeed } from '../markets/price-feed';
 import { computeSnapshot, loadAccountInputs, presentAccountOverview, type AccountInputs } from './account-snapshot';
+import { listAccountEventsSince } from './account-events';
 import { tradingEvents } from './trading-events';
 
 // =====================================================================
@@ -14,6 +15,7 @@ import { tradingEvents } from './trading-events';
 //
 // Client -> server
 //   {"op":"subscribe","accountId":"<uuid>"}   watch one account (a new subscribe replaces the previous one and sends a fresh snapshot)
+//   {"op":"subscribe","accountId":"<uuid>","afterSeq":123}  same, and replay every committed account event with seq > 123
 //   {"op":"unsubscribe"}
 //   {"op":"ping"}
 // Server -> client
@@ -22,6 +24,10 @@ import { tradingEvents } from './trading-events';
 //        Recomputed from the stored account state and the live Hyperliquid mark prices, WITHOUT a database read.
 //   {type:"orders", accountId, orders:[...]}   working orders, after every order / fill / cancel / expiry
 //   {type:"fills",  accountId, fills:[...]}    the latest fills, after every fill (the client de-duplicates by id)
+//   {type:"events", accountId, events:[{seq,type,payload,createdAt}], lastSeq, hasMore}
+//        committed, versioned account events (order accepted / triggered / cancelled, fill, protection armed, funding, risk,
+//        forced close, payout). seq grows by one per account. After a reconnect send afterSeq = last seen seq and every missed
+//        event is replayed; an event is only ever sent after its database transaction committed.
 //   {type:"error", code}  ACCOUNT_REQUIRED | ACCOUNT_NOT_FOUND | INVALID_JSON
 //   {type:"pong"}
 // =====================================================================
@@ -40,6 +46,8 @@ interface Session {
   // Reload bookkeeping: one reload at a time per session, a change during a reload triggers one more
   loading: boolean;
   reloadAgain: boolean;
+  // Last event sequence delivered to this session (replay cursor)
+  lastSeq: number | null;
 }
 
 export async function accountWebSocket(app: FastifyInstance) {
@@ -77,7 +85,8 @@ export async function accountWebSocket(app: FastifyInstance) {
     s.loading = true;
     const accountId = s.accountId;
     try {
-      const [inputs, orders, fills] = await Promise.all([
+      const cursor = s.lastSeq;
+      const [inputs, orders, fills, versionRow, missed] = await Promise.all([
         prisma.$transaction((tx) => loadAccountInputs(tx, accountId)),
         prisma.order.findMany({
           where: { accountId, status: { in: ['NEW', 'PARTIALLY_FILLED'] } },
@@ -86,12 +95,30 @@ export async function accountWebSocket(app: FastifyInstance) {
           take: 100,
         }),
         prisma.fill.findMany({ where: { accountId }, include: { market: { select: { symbol: true } } }, orderBy: { createdAt: 'desc' }, take: 50 }),
+        prisma.tradingAccount.findUnique({ where: { id: accountId }, select: { eventSeq: true } }),
+        cursor == null ? Promise.resolve([]) : prisma.$transaction((tx) => listAccountEventsSince(tx, accountId, cursor, 500)),
       ]);
       // The user may have switched account while the queries ran
       if (s.accountId !== accountId) return;
       s.inputs = inputs;
       s.loadedAt = Date.now();
       pushAccount(s);
+      // Replay of the committed events the client has not seen yet (cursor = last delivered seq)
+      const currentSeq = versionRow?.eventSeq ?? 0;
+      if (missed.length > 0) {
+        send(s, {
+          type: 'events',
+          accountId,
+          events: missed.map((e) => ({ seq: e.seq, type: e.type, payload: e.payload, createdAt: e.createdAt.toISOString() })),
+          lastSeq: missed[missed.length - 1].seq,
+          hasMore: missed.length === 500 && missed[missed.length - 1].seq < currentSeq,
+        });
+        s.lastSeq = missed[missed.length - 1].seq;
+        if (s.lastSeq < currentSeq) s.reloadAgain = true;
+      } else if (cursor == null) {
+        // First subscribe without a cursor: start at the current version (the snapshot above is the full state)
+        s.lastSeq = currentSeq;
+      }
       send(s, {
         type: 'orders',
         accountId,
@@ -109,6 +136,12 @@ export async function accountWebSocket(app: FastifyInstance) {
           reduceOnly: o.reduceOnly,
           postOnly: o.postOnly,
           closePosition: o.closePosition,
+          lifecycle: o.lifecycle,
+          pendingReason: o.pendingReason,
+          exitExecution: o.exitExecution,
+          ocoGroupId: o.ocoGroupId,
+          parentOrderId: o.parentOrderId,
+          triggeredAt: o.triggeredAt?.toISOString() ?? null,
           reservedMargin: o.reservedMargin.toString(),
           expiresAt: o.expiresAt?.toISOString() ?? null,
           createdAt: o.createdAt.toISOString(),
@@ -127,6 +160,7 @@ export async function accountWebSocket(app: FastifyInstance) {
           fee: f.fee.toString(),
           feeRate: f.feeRate.toString(),
           liquidity: f.liquidity,
+          classification: f.classification,
           realizedPnl: f.realizedPnl.toString(),
           createdAt: f.createdAt.toISOString(),
         })),
@@ -173,11 +207,12 @@ export async function accountWebSocket(app: FastifyInstance) {
       loadedAt: 0,
       loading: false,
       reloadAgain: false,
+      lastSeq: null,
     };
     sessions.add(session);
 
     socket.on('message', async (raw) => {
-      let msg: { op?: string; accountId?: unknown };
+      let msg: { op?: string; accountId?: unknown; afterSeq?: unknown };
       try {
         msg = JSON.parse(raw.toString());
       } catch {
@@ -189,6 +224,7 @@ export async function accountWebSocket(app: FastifyInstance) {
       if (msg.op === 'unsubscribe') {
         session.accountId = null;
         session.inputs = null;
+        session.lastSeq = null;
         return;
       }
 
@@ -201,6 +237,8 @@ export async function accountWebSocket(app: FastifyInstance) {
         session.accountId = owned.id;
         session.inputs = null;
         session.reloadAgain = false;
+        // afterSeq = replay cursor of a reconnecting client (null = start at the current version)
+        session.lastSeq = typeof msg.afterSeq === 'number' && Number.isInteger(msg.afterSeq) && msg.afterSeq >= 0 ? msg.afterSeq : null;
         await reload(session);
       }
     });

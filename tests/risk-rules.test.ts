@@ -1,6 +1,8 @@
+// FILE LOCATION: tests/risk-rules.test.ts
+// FOLDER: tests/  (replace the file at this exact path in your project)
 import Decimal from 'decimal.js';
 import { describe, expect, it } from 'vitest';
-import { computeFloors, evaluateRisk, floorHits, isHardBreach, isTargetSettled, latestResetBoundary, reviewDeadlineOf, tradingDateOf, type RiskInput } from '../src/modules/risk/risk-rules';
+import { computeFloors, evalEligibleNet, evaluateRisk, floorHits, isEligibleTargetMet, isHardBreach, isTargetSettled, latestResetBoundary, reviewDeadlineOf, tradingDateOf, type RiskInput } from '../src/modules/risk/risk-rules';
 
 const d = (v: Decimal.Value) => new Decimal(v);
 
@@ -192,5 +194,25 @@ describe('Risk Engine v1.1 additions', () => {
 
   it('R-104: an extreme gap that takes the equity below zero is a breach with the same rule', () => {
     expect(evaluateRisk({ ...elite, equity: d(-50) }).breach).not.toBeNull();
+  });
+});
+describe('eligible closed net (Calculation V5.1 CE-12 / Risk V5.1 RE-19)', () => {
+  const D = (v: string | number) => new Decimal(v);
+  it('closed PnL - booked fees + min(0, net funding)', () => {
+    expect(evalEligibleNet(D(1210), D(20), D(0)).toFixed()).toBe('1190');
+    expect(evalEligibleNet(D(1210), D(10), D(-5)).toFixed()).toBe('1195');
+  });
+  it('positive funding never counts towards the evaluation target', () => {
+    expect(evalEligibleNet(D(1190), D(0), D(50)).toFixed()).toBe('1190');
+    expect(isEligibleTargetMet(evalEligibleNet(D(1190), D(0), D(50)), D(1200))).toBe(false);
+  });
+  it('Elite S=12000, target 10%: 1190 fails, 1199.99 fails, 1200.00 passes; floating profit alone never passes', () => {
+    expect(isEligibleTargetMet(D(1190), D(1200))).toBe(false);
+    expect(isEligibleTargetMet(D('1199.99'), D(1200))).toBe(false);
+    expect(isEligibleTargetMet(D('1200.00'), D(1200))).toBe(true);
+    expect(isEligibleTargetMet(D(0), D(1200))).toBe(false);
+  });
+  it('an account without a target (Instant) never passes', () => {
+    expect(isEligibleTargetMet(D(5000), D(0))).toBe(false);
   });
 });

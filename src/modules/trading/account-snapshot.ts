@@ -1,10 +1,12 @@
 import type { AccountStage, AccountStatus, PositionMode } from '@prisma/client';
 import type { Tx } from '../../config/prisma';
-import { Decimal, toD } from '../../utils/decimal';
+import { Decimal, toD, ZERO } from '../../utils/decimal';
 import { priceFeed } from '../markets/price-feed';
 import { unrealizedPnl } from './engine/calculations';
 import { computeMetrics, isOverCap, type Leg, type WorkingExposure } from './engine/exposure';
 import { maintenanceMargin } from './engine/market-policy';
+import { estimateLiquidationPrice, type LiquidationEstimate } from './engine/liquidation';
+import { rulesOf } from '../risk/account-rules';
 
 // =====================================================================
 // Live account view (cross margin). Two steps so the terminal can refresh it every second WITHOUT a database read:
@@ -28,8 +30,9 @@ export interface PositionView {
   // |size| x mark x (0.5 / symbol max leverage)
   maintenanceMargin: Decimal;
   unrealizedPnl: Decimal;
-  // Cross margin: positions are not liquidated one by one, so this is always null.
+  // Conditional cross-margin ESTIMATE (Calculation V5.1 CE-09): approximate, null when it cannot be trusted. Not a hard floor.
   liquidationPrice: Decimal | null;
+  liquidationEstimate: LiquidationEstimate;
 }
 
 export interface AccountSnapshot {
@@ -38,8 +41,15 @@ export interface AccountSnapshot {
   equity: Decimal;
   // Initial margin of open positions
   marginUsed: Decimal;
-  // Classic free margin: equity - used margin - reserved margin (display only)
+  // Authoritative free margin: max(0, min(balance, equity) - used margin - reserved margin - holds)
   freeMargin: Decimal;
+  // Confirmed due-but-unbooked liabilities (already deducted from the equity) and approved holds (already deducted from the free margin)
+  liabilities: Decimal;
+  holds: Decimal;
+  // False for a breached / locked / inactive account or while the equity cannot be verified: new-entry capacity is then 0
+  accountActionable: boolean;
+  // OK, RISK_UNVERIFIED (a mark of an open position is stale) or the account status when it is not ACTIVE
+  riskState: string;
   // New-entry margin capacity: max(0, min(balance, equity) - used margin - pending margin)
   availableMargin: Decimal;
   // Total maintenance threshold of the account
@@ -80,6 +90,9 @@ export interface AccountInputs {
   grossExposureMultiple: number;
   legs: StoredLeg[];
   working: WorkingExposure[];
+  // Confirmed unbooked funding debits (positive number) and approved holds
+  liabilities: Decimal;
+  holds: Decimal;
 }
 
 // Mark price used for floating PnL: the live mark when it is fresh, otherwise the last stored mark
@@ -96,7 +109,7 @@ export function resolveMark(symbol: string, storedMark: Decimal): Decimal {
 export async function loadAccountInputs(tx: Tx, accountId: string): Promise<AccountInputs> {
   const account = await tx.tradingAccount.findUniqueOrThrow({
     where: { id: accountId },
-    select: { stage: true, status: true, startingBalance: true, balance: true, positionMode: true, plan: { select: { grossExposureMultiple: true } } },
+    include: { plan: true },
   });
   const rows = await tx.position.findMany({
     where: { accountId, size: { gt: 0 } },
@@ -108,14 +121,24 @@ export async function loadAccountInputs(tx: Tx, accountId: string): Promise<Acco
     include: { market: { select: { symbol: true } } },
   });
 
+  // Confirmed funding debits that are due but not booked yet (CE-01) and active holds (CE-02)
+  const [pendingFunding, activeHolds] = await Promise.all([
+    tx.fundingPayment.findMany({ where: { accountId, appliedAt: null, amount: { lt: 0 } }, select: { amount: true } }),
+    tx.accountHold.findMany({ where: { accountId, status: 'ACTIVE' }, select: { amount: true } }),
+  ]);
+  const liabilities = pendingFunding.reduce((sum, f) => sum.plus(toD(f.amount ?? 0).abs()), ZERO);
+  const holds = activeHolds.reduce((sum, h) => sum.plus(toD(h.amount)), ZERO);
+
   return {
     accountId,
+    liabilities,
+    holds,
     stage: account.stage,
     status: account.status,
     startingBalance: toD(account.startingBalance),
     balance: toD(account.balance),
     positionMode: account.positionMode,
-    grossExposureMultiple: account.plan.grossExposureMultiple,
+    grossExposureMultiple: rulesOf(account).grossExposureMultiple,
     legs: rows.map((p) => ({
       id: p.id,
       marketId: p.marketId,
@@ -156,6 +179,7 @@ export function computeSnapshot(inputs: AccountInputs): AccountSnapshot {
       maintenanceMargin: maintenanceMargin(l.size.mul(mark), l.maxLeverage),
       unrealizedPnl: unrealizedPnl(l.side, l.size, l.entryPrice, mark),
       liquidationPrice: null,
+      liquidationEstimate: { status: 'UNAVAILABLE', price: null, reason: 'NOT_COMPUTED', note: '' },
     };
   });
 
@@ -168,7 +192,25 @@ export function computeSnapshot(inputs: AccountInputs): AccountSnapshot {
     margin: v.margin,
     maxLeverage: inputs.legs[i].maxLeverage,
   }));
-  const metrics = computeMetrics(inputs.balance, legs, inputs.working);
+  const metrics = computeMetrics(inputs.balance, legs, inputs.working, { liabilities: inputs.liabilities, holds: inputs.holds });
+
+  // Conditional cross-margin liquidation estimate per position (approximate, null when it cannot be trusted)
+  views.forEach((v, i) => {
+    const est = estimateLiquidationPrice({
+      balance: inputs.balance,
+      liabilities: inputs.liabilities,
+      legs: legs.map((l) => ({ marketKey: l.marketKey, side: l.side, size: l.size, entryPrice: l.entryPrice, mark: l.mark, maxLeverage: l.maxLeverage })),
+      marketKey: legs[i].marketKey,
+      hasPendingOrders: inputs.working.length > 0,
+    });
+    v.liquidationEstimate = est;
+    v.liquidationPrice = est.price;
+  });
+
+  // Actionable capacity: only an ACTIVE account whose open marks are verified can open new exposure
+  const marksVerified = inputs.legs.every((l) => priceFeed.isMarkFresh(l.symbol));
+  const accountActionable = inputs.status === 'ACTIVE' && marksVerified;
+  const riskState = inputs.status !== 'ACTIVE' ? inputs.status : marksVerified ? 'OK' : 'RISK_UNVERIFIED';
 
   return {
     balance: metrics.balance,
@@ -176,7 +218,12 @@ export function computeSnapshot(inputs: AccountInputs): AccountSnapshot {
     equity: metrics.equity,
     marginUsed: metrics.initialMargin,
     freeMargin: metrics.freeMargin,
-    availableMargin: metrics.availableMargin,
+    liabilities: metrics.liabilities,
+    holds: metrics.holds,
+    // A breached / locked / unverified account has zero actionable new-entry margin even when the theoretical value is positive
+    availableMargin: accountActionable ? metrics.availableMargin : ZERO,
+    accountActionable,
+    riskState,
     maintenanceMargin: metrics.maintenanceMargin,
     reservedMargin: metrics.reservedMargin,
     grossExposure: metrics.grossExposure,
@@ -211,6 +258,10 @@ export function presentAccountOverview(
     reservedMargin: snapshot.reservedMargin.toString(),
     freeMargin: snapshot.freeMargin.toString(),
     availableMargin: snapshot.availableMargin.toString(),
+    liabilities: snapshot.liabilities.toString(),
+    holds: snapshot.holds.toString(),
+    accountActionable: snapshot.accountActionable,
+    riskState: snapshot.riskState,
     maintenanceMargin: snapshot.maintenanceMargin.toString(),
     // Older name of maintenanceMargin, kept so existing clients keep working
     maintenanceMarginRef: snapshot.maintenanceMargin.toString(),
@@ -231,7 +282,9 @@ export function presentAccountOverview(
       maintenanceMargin: p.maintenanceMargin.toString(),
       maintenanceMarginRef: p.maintenanceMargin.toString(),
       unrealizedPnl: p.unrealizedPnl.toString(),
-      liquidationPrice: null,
+      // Approximate conditional estimate, null when unavailable (see liquidationEstimate for the status and the reason)
+      liquidationPrice: p.liquidationPrice ? p.liquidationPrice.toDecimalPlaces(2).toString() : null,
+      liquidationEstimate: { status: p.liquidationEstimate.status, reason: p.liquidationEstimate.reason, note: p.liquidationEstimate.note },
     })),
   };
 }

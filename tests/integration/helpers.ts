@@ -17,7 +17,7 @@ export function assertTestDatabase() {
 export async function wipeDatabase() {
   assertTestDatabase();
   await prisma.$executeRawUnsafe(
-    'TRUNCATE "FundingPayment","FundingRate","Fill","Order","Position","LedgerEntry","RiskEvent","AuditLog","TradingAccount","Plan","Market","PlatformSetting","User" CASCADE',
+    'TRUNCATE "BackstopEvidence","ForcedCloseBatch","AccountEvent","AccountHold","MarketSnapshot","FundingPayment","FundingRate","Fill","Order","Position","LedgerEntry","RiskEvent","AuditLog","TradingAccount","Plan","Market","PlatformSetting","User" CASCADE',
   );
 }
 

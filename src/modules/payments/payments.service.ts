@@ -7,6 +7,8 @@ import { audit } from '../audit/audit.service';
 import { createCommissionForPurchase } from '../affiliates/affiliates.service';
 import { postLedgerEntry } from '../ledger/ledger.service';
 import { createInvoice, fetchInvoiceStatus } from './plisio.client';
+import { buildRuleSnapshot } from '../risk/account-rules';
+import { getSetting } from '../settings/settings.service';
 
 // Step 1: the customer chooses a plan and gets a Plisio invoice link.
 export async function createCheckout(userId: string, planId: string) {
@@ -69,12 +71,15 @@ async function activatePurchase(purchaseId: string) {
     await tx.purchase.update({ where: { id: purchaseId }, data: { status: 'PAID', paidAt: new Date() } });
 
     // purchaseId is UNIQUE on TradingAccount: a second account is impossible
+    const payoutConfig = await getSetting('payout');
     const account = await tx.tradingAccount.create({
       data: {
         userId: purchase.userId,
         planId: purchase.planId,
         purchaseId: purchase.id,
         stage: 'CHALLENGE',
+        // Immutable rule snapshot (Risk V5.1 RE-03): later plan edits never change this account
+        ruleSnapshot: buildRuleSnapshot(purchase.plan, purchase.plan.accountSize, 'CHALLENGE', payoutConfig.profitSplitPct),
         startingBalance: purchase.plan.accountSize,
         highWaterMark: purchase.plan.accountSize,
         dayStartBalance: purchase.plan.accountSize,

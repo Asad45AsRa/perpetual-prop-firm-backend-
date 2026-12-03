@@ -132,7 +132,16 @@ export function evaluateRisk(input: RiskInput): RiskResult {
   };
 }
 
-// Final pass test: the NET SETTLED balance (every position closed, every exit fee booked) must reach the target.
+// ---- Evaluation eligible net (Calculation V5.1 CE-12) ----
+//   EvalEligibleNet = ClosedRealizedTradePnL - BookedTradeFees + min(0, NetBookedFunding)
+// Floating profit, positive funding and payouts never count. Negative net funding reduces it.
+export const evalEligibleNet = (closedRealizedPnl: Decimal, bookedTradeFees: Decimal, netBookedFunding: Decimal): Decimal =>
+  closedRealizedPnl.minus(bookedTradeFees).plus(Decimal.min(0, netBookedFunding));
+
+// Target test on the eligible closed net: eligible net >= StartingTP x target rate (the profit target in dollars).
+export const isEligibleTargetMet = (eligibleNet: Decimal, profitTarget: Decimal): boolean => profitTarget.gt(0) && eligibleNet.gte(profitTarget);
+
+// Final pass test (legacy name, balance based): the NET SETTLED balance (every position closed, every exit fee booked) must reach the target.
 export const isTargetSettled = (settledBalance: Decimal, targetBalance: Decimal): boolean => settledBalance.gte(targetBalance);
 
 // Which floors the equity has reached (both can be true on the same event; the breach record keeps both observed values).

@@ -1,3 +1,5 @@
+# FILE LOCATION: docs/openapi-rbac.yaml
+# FOLDER: docs/  (replace the file at this exact path in your project)
 # FILE: docs/openapi-rbac.yaml
 openapi: 3.0.3
 info:
@@ -23,8 +25,8 @@ info:
       (`ruleVersion` + 1, `supersedesId`) and deactivates the old one. Existing accounts keep the rules they were bought with. `GET .../risk` shows `ruleVersion`.
     - **Daily snapshot:** one immutable `DailyRiskSnapshot` per account and UTC date. The day-start balance is rebuilt from the ledger state at 00:00 UTC, so a late or
       repeated job gives the same result.
-    - **Payout rebase:** when a payout is approved (the balance is deducted) the daily floor is rebased ONCE from the remaining balance
-      (`allowance = rate x max(startingBalance, remaining)`). The static floor is unchanged; a rejected payout never rebases.
+    - **Payout rebase (V5.1):** when a payout is REQUESTED the full gross distribution is reserved from the balance ONCE and the daily floor is rebased ONCE from the remaining balance
+      (`allowance = rate x max(startingBalance, remaining)`). The static floor is unchanged. A rejected payout restores the gross once and never rebases again; approval and on-chain confirmation never debit again. `amount` of a payout is the trader net share (gross x saved split).
     - **Breach evidence:** the breach risk event stores both floor observations (`dailyFloorHit`, `staticFloorHit`), `breachedAt` and `reviewDeadline` (72 hours).
       `GET .../risk` returns `breach` with the review state.
     - **Technical breach review:** `POST/GET /trading/accounts/{accountId}/breach-review` (72 hour window, one per breach); staff resolve it under `/admin/risk/breach-reviews`.
@@ -47,7 +49,7 @@ info:
       the floors and the marks is stored. A breach is never decided on a stale mark; the account is evaluated again with the first fresh mark.
     - **Margin-only forced close** (equity <= total maintenance threshold) happens only for an account that is not breached and does not fail it.
     - **Challenge pass:** only when the NET settled balance (positions closed, exit fees booked) is >= `startingBalance x (1 + profitTargetPct)`, with no breach,
-      and `minTradingDays` is met. A target that is reached only before the exit fees does not pass. The funded account starts at the original starting balance.
+      and the ELIGIBLE closed net (closed PnL - booked fees + min(0, net booked funding)) is at least the target. There is no minimum number of trading days. Floating profit and positive funding never pass an evaluation: the account first becomes `PASS_CANDIDATE` (no new exposure, positions are flattened) and the pass is decided when it is flat. The funded account starts at the original starting balance.
     - **New rejection `WOULD_BREACH` (HTTP 422):** an opening order is refused when its entry fee would put the equity at or below a risk floor.
       The order preview reports it as well and returns `effectiveFloor`, `riskRoom` and `riskRoomAfterFee`.
     - **Duplicate protection:** placing an order now REQUIRES an `Idempotency-Key` header (or `clientOrderId`), otherwise HTTP 400 `IDEMPOTENCY_KEY_REQUIRED`.
@@ -85,14 +87,18 @@ info:
       they use `GET /api/v1/markets/*` and the `ws://host/ws/market` WebSocket.
     - Live feed: `l2Book` (order book depth) + `activeAssetCtx` (mark, oracle, funding) with REST snapshot on start/reconnect,
       exponential reconnect, ping, silent-socket watchdog, crossed/empty book rejection and REST fallback for the mark price.
-    - **Stale prices block trading** (`MARKET_FEED_STALE`): the book must be fresh (`STALE_BOOK_MS`, default 5 s) AND the mark
-      price must be fresh (`STALE_MARK_MS`, default 10 s). Cancels still work while stale.
-    - **Order engine:** `MARKET` (walks the real book, VWAP), `LIMIT` (GTC / IOC, post-only), `STOP_MARKET`, `TAKE_PROFIT`,
-      `STOP_LOSS`, modify, cancel, cancel-all, close position, close-all, idempotent placement (`Idempotency-Key`).
-    - **Positions:** cross margin, `ONE_WAY` / `HEDGE` position modes, per-fill margin, PnL and fees posted through the ledger.
+    - **Stale prices block trading** (`MARKET_FEED_STALE`, official name `MARKET_DATA_STALE`): the BBO / L2 book must be at most 2 s old
+      (`STALE_BOOK_MS`, default 2000) AND the Mark / Oracle at most 5 s old (`STALE_MARK_MS` / `STALE_PRICE_MS`, default 5000). A crossed or malformed
+      book is `INVALID_MARKET_SNAPSHOT`. Cancels still work while stale.
+    - **Order engine (V5.2):** fills come from the ordered L2 book at the level weighted VWAP, all-or-none for ordinary `MARKET` / `LIMIT` orders, with a 0.5 percent
+      Mid price protection on every consumed level of a manual market order. `STOP_MARKET`, `STOP_LIMIT`, `TAKE_PROFIT` / `STOP_LOSS` (MARKET or LIMIT child, OCO),
+      attached TP / SL brackets, modify, cancel, cancel-all, close position, close-all, idempotent placement (`Idempotency-Key`).
+    - **Forced close (Risk V5.1):** a breach / maintenance / pass close is a durable batch: decision persisted first, three fresh L2 attempts (0 / 500 / 1000 ms),
+      then the residual is settled at a VERIFIED reference (Mark with corroborator, Oracle fallback) or stays `BACKSTOP_REFERENCE_PENDING`. Taker fee only, no penalty.
+    - **Positions:** cross margin, ONE-WAY only (one net position per symbol), per-fill margin, PnL and fees posted through the ledger.
     - **Fees:** maker/taker by market group (crypto 0.01 % / 0.04 %, equity 0 / 0.03 %, commodity / index / FX 0 / 0.005 %),
       overridable per market. Fees are rounded up, signed amounts down.
-    - **Funding:** hourly (UTC) snapshot of open positions, posted once per position and hour when Hyperliquid publishes the rate.
+    - **Funding (ON by default):** hourly (UTC) snapshot of open positions (position epoch quantity x verified oracle). When Hyperliquid publishes the rate the row is CONFIRMED: a confirmed debit is a due-but-unbooked liability deducted from the equity once and evaluated by the risk engine immediately, then booked and cleared atomically. Never guessed, replay safe.
     - **Admin Markets:** sync from Hyperliquid, close-only, halt, notional limits, per-market fees, risk-tier versioning.
     - New stable trading error codes (HTTP 422) the frontend can map to messages (see "Trading errors").
 
@@ -520,11 +526,41 @@ components:
       type: string
       enum: [ONE_WAY, HEDGE]
       description: 'ONE_WAY = one net position per market (the only mode in v1). HEDGE exists only for old accounts and cannot be selected (HEDGE_NOT_AVAILABLE).'
-    OrderType: { type: string, enum: [MARKET, LIMIT, STOP_MARKET, TAKE_PROFIT, STOP_LOSS] }
+    OrderType: { type: string, enum: [MARKET, LIMIT, STOP_MARKET, STOP_LIMIT, TAKE_PROFIT, STOP_LOSS] }
     OrderStatus: { type: string, enum: [NEW, PARTIALLY_FILLED, FILLED, CANCELED, REJECTED] }
     TimeInForce: { type: string, enum: [GTC, IOC], description: 'Always GTC in v1 (IOC is not enabled). Use `expiry` for limit orders.' }
     Expiry: { type: string, enum: [GTC, 5m, 1h, 24h, 30d], description: 'Limit orders only. The server cancels the order at expiry and releases its margin.' }
     Liquidity: { type: string, enum: [MAKER, TAKER] }
+    ExitExecution: { type: string, enum: [MARKET, LIMIT], description: 'TP / SL child family. MARKET = reduce-only L2 slices (partial fills allowed, retried). LIMIT = all-or-none at the limit or better, or pending; never converted to a Market order.' }
+    StableErrorCode:
+      type: string
+      description: |
+        Official machine-readable name of a rejection. When the API keeps an older `code` for the same condition, the official name is in `details.stableCode`:
+        `MARKET_FEED_STALE` -> `MARKET_DATA_STALE`, `LIQUIDITY_GUARD` / `LIQUIDITY_UNAVAILABLE` -> `ENTRY_LIQUIDITY_10PCT`, `GROSS_EXPOSURE_CAP` -> `GROSS_EXPOSURE_LIMIT`,
+        `LEVERAGE_CAP` -> `LEVERAGE_TOO_HIGH`, `POST_ONLY_WOULD_TAKE` -> `POST_ONLY_WOULD_CROSS`, `REDUCE_ONLY` / `REDUCE_ONLY_EXCESS` -> `REDUCE_ONLY_VIOLATION`,
+        `TRIGGER_WOULD_FIRE` -> `INVALID_TP_SL`, `MARKET_DISABLED` -> `MARKET_NOT_ENABLED`; a breached / locked / closing account returns `ACCOUNT_NOT_ACTIVE` with `stableCode: ACCOUNT_BREACHED`.
+      enum: [ACCOUNT_NOT_ACTIVE, ACCOUNT_BREACHED, MARKET_NOT_ENABLED, MARKET_DATA_STALE, INVALID_MARKET_SNAPSHOT, PRICE_PROTECTION_EXCEEDED, ENTRY_LIQUIDITY_10PCT, INSUFFICIENT_MARGIN, GROSS_EXPOSURE_LIMIT, LEVERAGE_TOO_HIGH, LIMIT_FULL_DEPTH_UNAVAILABLE, POST_ONLY_WOULD_CROSS, REDUCE_ONLY_VIOLATION, INVALID_TP_SL, PROTECTIVE_EXIT_PENDING, BACKSTOP_REFERENCE_PENDING, FUNDING_AWAITING_REFERENCE, RISK_UNVERIFIED, ORDER_CAPACITY_EXCEEDED, CAPACITY_CHANGED]
+    BracketLeg:
+      type: object
+      required: [trigger]
+      description: One TP or SL leg sent with an entry. Stored INACTIVE until the entry fill commits, then armed once as a reduce-only order linked by an OCO group.
+      properties:
+        type: { allOf: [{ $ref: '#/components/schemas/ExitExecution' }], default: MARKET }
+        trigger: { allOf: [{ $ref: '#/components/schemas/Decimal' }], description: 'Mark trigger price. LONG TP: Mark >= trigger, LONG SL: Mark <= trigger, SHORT TP: Mark <= trigger, SHORT SL: Mark >= trigger.' }
+        limit: { allOf: [{ $ref: '#/components/schemas/Decimal' }], description: 'Required for type LIMIT: minimum SELL price (long) / maximum BUY price (short). Stored separately from the trigger.' }
+    Bracket:
+      type: object
+      properties:
+        takeProfit: { $ref: '#/components/schemas/BracketLeg' }
+        stopLoss: { $ref: '#/components/schemas/BracketLeg' }
+    AccountEvent:
+      type: object
+      description: Committed, versioned account event. `seq` grows by one per account and is written in the same transaction as the change it describes.
+      properties:
+        seq: { type: integer }
+        type: { type: string, enum: [ORDER_ACCEPTED, ORDER_PENDING, ORDER_TRIGGERED, ORDER_CANCELLED, ORDER_EXPIRED, ORDER_REJECTED, FILL, POSITION, PROTECTION_ARMED, PROTECTIVE_EXIT_PENDING, FUNDING, RISK, FORCED_CLOSE, BACKSTOP, PASS, PAYOUT, LEDGER] }
+        payload: { type: object, additionalProperties: true }
+        createdAt: { type: string, format: date-time }
     LedgerType: { type: string, enum: [DEPOSIT, REALIZED_PNL, FEE, FUNDING, PAYOUT, ADJUSTMENT] }
     Market:
       type: object
@@ -683,12 +719,19 @@ components:
       type: object
       required: [symbol, side]
       description: |
+        Trading Engine V5.2. Execution price = the ordered L2 book (BUY consumes the lowest asks, SELL the highest bids), fill price = level weighted VWAP,
+        fee on the executed notional (sum of price x quantity). The Mark is only a trigger / risk / PnL input, the Oracle only funding / backstop input.
+        Ordinary Market and Limit orders are ALL-OR-NONE.
+
         | type | needs |
         |---|---|
-        | `MARKET` (default) | `size`. Fills in FULL at the fresh server mark, zero slippage, taker fee. An opening order must also pass the liquidity guard. |
-        | `LIMIT` | `size`, `limitPrice`. Marketable at acceptance (crosses the best opposite price OR the mark) = taker fill at the fresh mark, never worse than the limit. Otherwise it rests and fills in full at its exact limit price (maker) when a LATER fresh mark crosses it. `postOnly` rejects a marketable order. Optional `expiry`. |
-        | `STOP_MARKET` | `size`, `triggerPrice`. Entry stop, reserves nothing; margin and caps are re-checked when the mark touches the trigger. |
-        | `TAKE_PROFIT` / `STOP_LOSS` | `triggerPrice` + `size` or `closePosition: true`. Reduce-only, triggered by the mark only. Fills at the trigger price (the first fresh mark after a data outage). |
+        | `MARKET` (default) | `size`. Fills in FULL on the fresh verified L2 book at the VWAP (taker). Manual price protection: EVERY consumed level AND the VWAP must stay inside 0.5 percent of the current Mid (BUY <= Mid x 1.005, SELL >= Mid x 0.995), otherwise `PRICE_PROTECTION_EXCEEDED` and nothing is executed. An opening order must also pass the 10 percent liquidity guard. |
+        | `LIMIT` | `size`, `limitPrice`. Marketable at acceptance = the best opposite price of the BOOK crosses the limit (the Mark never decides). With full price-qualified depth: taker fill at the VWAP, never worse than the limit. Without it the order stays PENDING (`pendingReason: LIMIT_FULL_DEPTH_UNAVAILABLE`, no fee, no partial fill, margin reserved). A passive order fills as maker only after a LATER fresh book proves the FULL quantity. `postOnly` rejects a marketable order. Optional `expiry`. |
+        | `STOP_MARKET` | `size`, `triggerPrice`. Entry stop, reserves nothing; at the Mark trigger it becomes an ordinary Market order (full-or-reject, no guaranteed trigger-price fill). |
+        | `STOP_LIMIT` | `size`, `triggerPrice`, `limitPrice`. The Mark trigger activates ONE price-limited, all-or-none child (never a Market order); margin and caps are revalidated and reserved at that moment. |
+        | `TAKE_PROFIT` / `STOP_LOSS` | `triggerPrice` + `size` or `closePosition: true`, optional `exitExecution` (default MARKET) and `limitPrice` for a LIMIT child. Always reduce-only, Mark triggered. A MARKET child takes partial L2 slices and is retried (0 / 500 / 1000 ms, then once per second for 30 s, then `PROTECTIVE_EXIT_PENDING` and once per 5 s, never abandoned). TP and SL of one position share an OCO group: a triggered SL cancels the TP at once, a TP keeps the SL armed. Sizes are cut down to the live position after every reduction. |
+
+        One-way mode only: a symbol has one net position. A fully ineligible order never changes any state (no fee, no fill, no reservation).
       properties:
         symbol: { type: string, minLength: 1, maxLength: 20, example: BTC }
         side: { $ref: '#/components/schemas/OrderSide' }
@@ -697,11 +740,16 @@ components:
         closePosition: { type: boolean, default: false, description: 'TP / SL that always closes the whole position (size follows the position).' }
         limitPrice: { $ref: '#/components/schemas/Decimal' }
         triggerPrice: { $ref: '#/components/schemas/Decimal' }
-        leverage: { type: integer, minimum: 1, maximum: 200, default: 1, description: 'Per order. Effective max = min(market, plan). Terminals should default to min(3, maximum).' }
+        leverage: { type: integer, minimum: 1, maximum: 200, default: 1, description: 'Per order. Effective max = min(market, account rule snapshot). Terminals should default to min(3, maximum).' }
         reduceOnly: { type: boolean, default: false, description: 'Capped to the open quantity, never reverses a position.' }
         postOnly: { type: boolean, default: false }
         expiry: { allOf: [{ $ref: '#/components/schemas/Expiry' }], default: GTC }
-        positionSide: { $ref: '#/components/schemas/PositionSide' }
+        positionSide: { allOf: [{ $ref: '#/components/schemas/PositionSide' }], description: 'Ignored in one-way mode (kept for older clients). A reduce-only order always works on the leg its side closes.' }
+        exitExecution: { $ref: '#/components/schemas/ExitExecution' }
+        bracket: { allOf: [{ $ref: '#/components/schemas/Bracket' }], description: 'Optional TP / SL intents of an OPENING order. Invalid direction / limit / tick rejects the whole entry with INVALID_TP_SL unless `acknowledgeAtypicalBracket` is true.' }
+        acknowledgeAtypicalBracket: { type: boolean, default: false, description: 'Confirms a disclosed atypical TP / SL setup (trigger already active or on the wrong side). Prices are never changed silently.' }
+        expectedAccountVersion: { type: integer, minimum: 0, description: 'The `accountVersion` of the preview. A changed account rejects with ACCOUNT_VERSION_CHANGED.' }
+        expectedMaxQty: { allOf: [{ $ref: '#/components/schemas/Decimal' }], description: 'The maximum quantity the confirmed preview showed. A larger size rejects with ORDER_CAPACITY_EXCEEDED (never resized); a capacity that shrank since rejects with CAPACITY_CHANGED.' }
         clientOrderId: { type: string, minLength: 1, maxLength: 64, description: 'Same as the `Idempotency-Key` header.' }
     ModifyOrderRequest:
       type: object
@@ -729,7 +777,15 @@ components:
         timeInForce: { $ref: '#/components/schemas/TimeInForce' }
         positionSide: { type: string, nullable: true, allOf: [{ $ref: '#/components/schemas/PositionSide' }] }
         closePosition: { type: boolean }
-        maxSlippagePct: { type: string, nullable: true, description: 'Always null (there is no slippage model, fills use the mark price).' }
+        maxSlippagePct: { type: string, nullable: true, description: 'Always null (price protection is the fixed 0.5 percent Mid bound of manual market orders).' }
+        lifecycle: { type: string, nullable: true, description: 'Detailed state: RESTING, TRIGGER_ARMED, TRIGGERED_LIMIT_PENDING, EXECUTING, PARTIALLY_FILLED, FILLED, CANCELLED, EXPIRED, REJECTED, PROTECTIVE_EXIT_PENDING, FORCED_CLOSE_IN_PROGRESS.' }
+        pendingReason: { type: string, nullable: true, example: LIMIT_FULL_DEPTH_UNAVAILABLE, description: 'Why the order waits (LIMIT_FULL_DEPTH_UNAVAILABLE, ENTRY_LIQUIDITY_10PCT, PROTECTIVE_EXIT_PENDING).' }
+        exitExecution: { type: string, nullable: true, allOf: [{ $ref: '#/components/schemas/ExitExecution' }] }
+        parentOrderId: { type: string, format: uuid, nullable: true, description: 'The entry that armed this TP / SL.' }
+        ocoGroupId: { type: string, format: uuid, nullable: true }
+        acceptedMarketable: { type: boolean, nullable: true, description: 'Was the limit marketable against the book at acceptance (decides maker / taker later).' }
+        retryCount: { type: integer, description: 'Attempts of a triggered protective Market exit.' }
+        version: { type: integer }
         expiresAt: { type: string, format: date-time, nullable: true, description: 'Resting limit orders with an expiry.' }
         reservedMargin: { type: string, description: Margin + fee buffer held for the unfilled part of a resting opening order. }
         triggeredAt: { type: string, format: date-time, nullable: true }
@@ -753,7 +809,9 @@ components:
         realizedPnl: { type: string }
         bookLevels: { type: array, nullable: true, items: { type: array, items: { type: string } }, description: 'Consumed levels `[[price, size], ...]`.' }
         bookTime: { type: string, format: date-time, nullable: true }
-        rulesVersion: { type: string, nullable: true, example: engine-1.0 }
+        rulesVersion: { type: string, nullable: true, example: engine-1.0, description: 'Ends with +backstop for a verified reference settlement.' }
+        classification: { type: string, nullable: true, example: RESTING_FULL_DEPTH_PROVEN, description: 'Why the fill is maker / taker (MARKET_TAKER, MARKETABLE_LIMIT_TAKER, RESTING_FULL_DEPTH_PROVEN, STOP_MARKET_TAKER, PROTECTIVE_MARKET_SLICE, FORCED_DEPTH_SLICE, BACKSTOP_REFERENCE_MARK / ORACLE).' }
+        snapshotId: { type: string, format: uuid, nullable: true, description: 'Immutable market snapshot behind the fill.' }
         createdAt: { type: string, format: date-time }
     PlaceOrderResult:
       type: object
@@ -789,14 +847,20 @@ components:
         maintenanceMargin: { type: string, description: '|size| x mark x 0.5 / symbol max leverage.' }
         maintenanceMarginRef: { type: string, description: Same value as maintenanceMargin (older name). }
         unrealizedPnl: { type: string }
-        liquidationPrice: { type: string, nullable: true, description: 'Always null (cross margin, no per-position liquidation price).' }
+        liquidationPrice: { type: string, nullable: true, description: 'APPROXIMATE conditional cross-margin estimate (other positions unchanged). Null when unavailable. Not a hard floor and not a promise: the daily / static loss limit can close the account earlier.' }
+        liquidationEstimate:
+          type: object
+          properties:
+            status: { type: string, enum: [APPROXIMATE, UNAVAILABLE] }
+            reason: { type: string, nullable: true }
+            note: { type: string }
     AccountOverview:
       type: object
-      description: 'Cross margin. `equity = balance + unrealizedPnl`; `availableMargin` is the NEW-ENTRY capacity `max(0, min(balance, equity) - marginUsed - reservedMargin)` (floating gains do not increase it). Streamed every second on /ws/account.'
+      description: 'Cross margin. `equity = balance + unrealizedPnl - liabilities`; `availableMargin` is the NEW-ENTRY capacity `max(0, min(balance, equity) - marginUsed - reservedMargin)` (floating gains do not increase it). Streamed every second on /ws/account.'
       properties:
         id: { type: string, format: uuid }
         stage: { type: string, enum: [CHALLENGE, FUNDED] }
-        status: { type: string, enum: [ACTIVE, PASSED, BREACHED, DISABLED] }
+        status: { type: string, enum: [ACTIVE, PASSED, BREACHED, DISABLED, PASS_CANDIDATE, CLOSURE_PENDING], description: 'PASS_CANDIDATE: target projected, positions are being flattened, no new exposure. CLOSURE_PENDING: maintenance-margin forced close running.' }
         positionMode: { $ref: '#/components/schemas/PositionMode' }
         startingBalance: { type: string }
         balance: { type: string }
@@ -804,8 +868,12 @@ components:
         equity: { type: string }
         marginUsed: { type: string }
         reservedMargin: { type: string, description: Margin reserved by working orders. }
-        freeMargin: { type: string, description: 'Classic free margin: equity - marginUsed - reservedMargin (display only).' }
-        availableMargin: { type: string, description: 'New-entry margin capacity.' }
+        freeMargin: { type: string, description: 'Authoritative free margin: max(0, min(balance, equity) - marginUsed - reservedMargin - holds). Floating gains never raise it.' }
+        availableMargin: { type: string, description: 'New-entry margin capacity. 0 for a breached / locked / closing account or while a mark of an open position is stale (RISK_UNVERIFIED), even when the theoretical value is positive.' }
+        liabilities: { type: string, description: 'Confirmed funding debits that are due but not booked yet. Already deducted from the equity (once).' }
+        holds: { type: string, description: 'Approved holds, already deducted from the free margin.' }
+        accountActionable: { type: boolean }
+        riskState: { type: string, description: 'OK, RISK_UNVERIFIED or the account status when it is not ACTIVE.' }
         maintenanceMargin: { type: string, description: Total maintenance threshold of all positions. }
         maintenanceMarginRef: { type: string, description: Same value as maintenanceMargin (older name). }
         grossExposure: { type: string }
@@ -816,12 +884,14 @@ components:
     OrderPreviewRequest:
       type: object
       required: [symbol, side]
-      description: Send exactly ONE of `size` (coins), `notionalUsd` (value) or `marginUsd` (value = margin x leverage).
+      description: Send exactly ONE of `size` (coins), `notionalUsd` (value), `marginUsd` (value = margin x leverage) or `capacityPct` (25 / 50 / 75 / 100 percent of the actionable maximum quantity).
       properties:
         symbol: { type: string, example: BTC }
         side: { $ref: '#/components/schemas/OrderSide' }
-        type: { type: string, enum: [MARKET, LIMIT, STOP_MARKET], default: MARKET }
+        type: { type: string, enum: [MARKET, LIMIT, STOP_MARKET, STOP_LIMIT], default: MARKET }
         size: { $ref: '#/components/schemas/Decimal' }
+        capacityPct: { type: integer, enum: [25, 50, 75, 100] }
+        bracket: { $ref: '#/components/schemas/Bracket' }
         notionalUsd: { $ref: '#/components/schemas/Decimal' }
         marginUsd: { $ref: '#/components/schemas/Decimal' }
         leverage: { type: integer, minimum: 1, maximum: 200, default: 1 }
@@ -831,15 +901,31 @@ components:
         postOnly: { type: boolean, default: false }
     OrderPreview:
       type: object
-      description: Read-only calculation on the live mark and the account state. Nothing is reserved or written.
+      description: Read-only calculation on the verified L2 book, the mark and the account state. Nothing is reserved or written. The confirmation re-validates everything.
       properties:
         symbol: { type: string }
         side: { $ref: '#/components/schemas/OrderSide' }
         type: { $ref: '#/components/schemas/OrderType' }
         status: { type: string, enum: [READY, BLOCKED] }
         feedStatus: { type: string, enum: [LIVE, DELAYED, PAUSED] }
+        accountVersion: { type: integer, description: 'Send back as expectedAccountVersion when confirming.' }
         markPrice: { type: string }
-        referencePrice: { type: string, description: 'Price used for the estimate: mark, limit price or trigger price.' }
+        midPrice: { type: string }
+        referencePrice: { type: string, description: 'Estimated execution price: the L2 VWAP of an order that fills now, otherwise the limit / trigger / best opposite price.' }
+        estimatedVwap: { type: string, nullable: true }
+        pendingReason: { type: string, nullable: true, description: 'A marketable limit without full depth would wait (LIMIT_FULL_DEPTH_UNAVAILABLE).' }
+        maxQty: { type: string, description: 'Actionable maximum quantity (floored to the lot step).' }
+        capacity:
+          type: object
+          description: 'MaxOpeningNotional = max(0, min(FreeMargin / (1/L + fee), exposure room, symbol cap, 0.10 x robust 30 s depth)). 0 for a non-active account.'
+          properties:
+            maxNotionalUsd: { type: string }
+            maxQty: { type: string }
+            theoreticalNotionalUsd: { type: string }
+            binding: { type: string, nullable: true }
+            buttons: { type: array, items: { type: object, properties: { pct: { type: integer }, size: { type: string } } } }
+        bracket: { type: array, items: { type: object, additionalProperties: true }, description: 'Per TP / SL leg: direction issues and the estimated exit P&L (gross, exit fee, incremental net). Estimate only.' }
+        liquidationEstimate: { type: object, nullable: true, additionalProperties: true, description: 'APPROXIMATE conditional liquidation estimate of the resulting position.' }
         liquidity: { $ref: '#/components/schemas/Liquidity' }
         size: { type: string }
         notionalUsd: { type: string }
@@ -872,7 +958,9 @@ components:
           description: The rule that would reject THIS order (the same rules and codes as placing it).
           properties:
             code: { type: string }
+            stableCode: { type: string }
             message: { type: string }
+            details: { type: object, additionalProperties: true }
         note: { type: string }
     RiskStatus:
       type: object
@@ -941,10 +1029,14 @@ components:
             targetBalance: { type: string, description: 'startingBalance x (1 + ratePct).' }
             profit: { type: string, description: Equity minus startingBalance. }
             estimatedExitFees: { type: string, description: Taker fees to close every position at the current marks. }
-            netProjected: { type: string, description: Equity minus the estimated exit fees. }
-            progressPct: { type: string, description: 0 to 100, based on netProjected. }
+            netProjected: { type: string, description: 'Starting balance + projected ELIGIBLE net (closed net + floating PnL - estimated exit fees).' }
+            progressPct: { type: string, description: '0 to 100, based on the projected eligible net.' }
+            eligibleClosedNet: { type: string, description: 'Closed realized PnL - booked trade fees + min(0, net booked funding). The only figure that passes an evaluation.' }
+            closedRealizedPnl: { type: string }
+            bookedTradeFees: { type: string }
+            netBookedFunding: { type: string }
             remaining: { type: string }
-            minTradingDays: { type: integer }
+            minTradingDays: { type: integer, description: 'Always 0 since V5.1 (no minimum trading days).' }
             tradingDays: { type: integer }
         exposure:
           type: object
@@ -2276,6 +2368,31 @@ paths:
       parameters: [{ $ref: '#/components/parameters/AccountIdParam' }]
       responses:
         '200': { description: Fills, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Fill' } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/trading/accounts/{accountId}/events:
+    get:
+      tags: [Trading]
+      summary: Committed account events after a cursor (replay for a reconnecting terminal)
+      description: |
+        The same versioned events as the private stream `/ws/account` (`{type:"events"}` messages; subscribe with `afterSeq` to replay).
+        An event only exists after its database transaction committed. Send the last seen `seq` as `after`.
+      security: [{ customerCookie: [] }]
+      x-rbac: portal:TRADER + ownership
+      parameters:
+        - { $ref: '#/components/parameters/AccountIdParam' }
+        - { name: after, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 200 } }
+      responses:
+        '200':
+          description: Events, oldest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  events: { type: array, items: { $ref: '#/components/schemas/AccountEvent' } }
+                  lastSeq: { type: integer }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
   /api/v1/trading/accounts/{accountId}/ledger:

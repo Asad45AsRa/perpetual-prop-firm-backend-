@@ -11,10 +11,19 @@ import * as service from './trading.service';
 const decimalString = z.string().regex(/^\d+(\.\d+)?$/, 'must be a positive decimal string');
 const positive = decimalString.refine((v) => new Decimal(v).gt(0), 'must be greater than 0');
 
+// One TP / SL leg that is sent together with an entry order (V5.2). MARKET child: partial L2 slices with retries.
+// LIMIT child: all-or-none at "limit" or better (minimum SELL for a long, maximum BUY for a short) or pending.
+const bracketLeg = z.object({
+  type: z.enum(['MARKET', 'LIMIT']).default('MARKET'),
+  trigger: positive,
+  limit: positive.optional(),
+});
+const bracketSchema = z.object({ takeProfit: bracketLeg.optional(), stopLoss: bracketLeg.optional() });
+
 const orderSchema = z.object({
   symbol: z.string().min(1).max(20),
   side: z.enum(['BUY', 'SELL']),
-  type: z.enum(['MARKET', 'LIMIT', 'STOP_MARKET', 'TAKE_PROFIT', 'STOP_LOSS']).default('MARKET'),
+  type: z.enum(['MARKET', 'LIMIT', 'STOP_MARKET', 'STOP_LIMIT', 'TAKE_PROFIT', 'STOP_LOSS']).default('MARKET'),
   size: positive.optional(),
   // TP / SL that always closes the whole position (the size follows the position)
   closePosition: z.boolean().default(false),
@@ -28,6 +37,15 @@ const orderSchema = z.object({
   // Hedge mode: which leg the order works on
   positionSide: z.enum(['LONG', 'SHORT']).optional(),
   clientOrderId: z.string().min(1).max(64).optional(),
+  // TAKE_PROFIT / STOP_LOSS child family (default MARKET; LIMIT needs limitPrice)
+  exitExecution: z.enum(['MARKET', 'LIMIT']).optional(),
+  // Optional TP / SL intents of an entry order. They stay inactive until the entry fill commits.
+  bracket: bracketSchema.optional(),
+  // Confirms a disclosed atypical TP / SL setup (trigger already active or on the wrong side)
+  acknowledgeAtypicalBracket: z.boolean().default(false),
+  // Optimistic locks of the confirmed ticket: the account event version and the maximum quantity the preview showed
+  expectedAccountVersion: z.number().int().min(0).optional(),
+  expectedMaxQty: positive.optional(),
 });
 
 // Order ticket preview: send ONE of size (coins), notionalUsd (value) or marginUsd (margin x leverage)
@@ -35,7 +53,7 @@ const previewSchema = z
   .object({
     symbol: z.string().min(1).max(20),
     side: z.enum(['BUY', 'SELL']),
-    type: z.enum(['MARKET', 'LIMIT', 'STOP_MARKET']).default('MARKET'),
+    type: z.enum(['MARKET', 'LIMIT', 'STOP_MARKET', 'STOP_LIMIT']).default('MARKET'),
     size: positive.optional(),
     notionalUsd: positive.optional(),
     marginUsd: positive.optional(),
@@ -44,14 +62,24 @@ const previewSchema = z
     triggerPrice: positive.optional(),
     reduceOnly: z.boolean().default(false),
     postOnly: z.boolean().default(false),
+    // TP / SL intents: the preview returns the estimated exit P&L of each leg
+    bracket: bracketSchema.optional(),
+    // Percentage button (25 / 50 / 75 / 100): the preview returns the size of that share of the maximum
+    capacityPct: z.union([z.literal(25), z.literal(50), z.literal(75), z.literal(100)]).optional(),
   })
-  .refine((v) => [v.size, v.notionalUsd, v.marginUsd].filter(Boolean).length === 1, 'Send exactly one of size, notionalUsd, marginUsd')
+  .refine((v) => [v.size, v.notionalUsd, v.marginUsd, v.capacityPct].filter(Boolean).length === 1, 'Send exactly one of size, notionalUsd, marginUsd, capacityPct')
   .refine((v) => v.type !== 'LIMIT' || !!v.limitPrice, 'A limit order needs a limit price')
-  .refine((v) => v.type !== 'STOP_MARKET' || !!v.triggerPrice, 'A stop order needs a trigger price');
+  .refine((v) => v.type !== 'STOP_MARKET' || !!v.triggerPrice, 'A stop order needs a trigger price')
+  .refine((v) => v.type !== 'STOP_LIMIT' || (!!v.triggerPrice && !!v.limitPrice), 'A stop limit order needs a trigger price and a limit price');
 
 const modifySchema = z
   .object({ size: positive.optional(), limitPrice: positive.optional(), triggerPrice: positive.optional() })
   .refine((v) => v.size || v.limitPrice || v.triggerPrice, 'Send at least one of size, limitPrice, triggerPrice');
+
+const toBracket = (b: z.infer<typeof bracketSchema>) => ({
+  takeProfit: b.takeProfit ? { type: b.takeProfit.type, trigger: new Decimal(b.takeProfit.trigger), limit: b.takeProfit.limit ? new Decimal(b.takeProfit.limit) : null } : null,
+  stopLoss: b.stopLoss ? { type: b.stopLoss.type, trigger: new Decimal(b.stopLoss.trigger), limit: b.stopLoss.limit ? new Decimal(b.stopLoss.limit) : null } : null,
+});
 
 const accountParams = z.object({ accountId: z.string().uuid() });
 const orderParams = z.object({ accountId: z.string().uuid(), orderId: z.string().uuid() });
@@ -140,6 +168,11 @@ export async function tradingRoutes(app: FastifyInstance) {
         expiresAt: body.type === 'LIMIT' ? expiryToDate(body.expiry) : null,
         positionSide: body.positionSide ?? null,
         clientOrderId,
+        exitExecution: body.exitExecution,
+        bracket: body.bracket ? toBracket(body.bracket) : null,
+        acknowledgeAtypicalBracket: body.acknowledgeAtypicalBracket,
+        expectedAccountVersion: body.expectedAccountVersion,
+        expectedMaxQty: body.expectedMaxQty ? new Decimal(body.expectedMaxQty) : null,
       },
       // Duplicate order protection: an identical new order within the admin-set window is refused (risk.duplicateOrderWindowMs)
       { guardDuplicates: true },
@@ -165,7 +198,16 @@ export async function tradingRoutes(app: FastifyInstance) {
       triggerPrice: body.triggerPrice ? new Decimal(body.triggerPrice) : null,
       reduceOnly: body.reduceOnly,
       postOnly: body.postOnly,
+      bracket: body.bracket ? toBracket(body.bracket) : null,
+      capacityPct: body.capacityPct,
     });
+  });
+
+  // Committed account events after a cursor (replay for a reconnecting terminal). Same events as the private WebSocket stream.
+  app.get('/accounts/:accountId/events', async (req) => {
+    const { accountId } = parse(accountParams, req.params);
+    const q = parse(z.object({ after: z.coerce.number().int().min(0).default(0), limit: z.coerce.number().int().min(1).max(500).default(200) }), req.query);
+    return service.listAccountEvents(req.user!.id, accountId, q.after, q.limit);
   });
 
   app.get('/accounts/:accountId/orders', async (req) => {

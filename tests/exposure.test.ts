@@ -49,7 +49,7 @@ describe('account metrics (cross margin)', () => {
     const gain = computeMetrics(d(10000), [leg({ mark: d(91000) })]);
     expect(gain.equity.toString()).toBe('11000');
     expect(gain.availableMargin.toString()).toBe('8000'); // 10,000 - 2,000 (not 9,000)
-    expect(gain.freeMargin.toString()).toBe('9000'); // classic free margin may include the gain (display only)
+    expect(gain.freeMargin.toString()).toBe('8000'); // V5.1 CE-02: free margin never includes floating gains
     const loss = computeMetrics(d(10000), [leg({ mark: d(89000) })]);
     expect(loss.equity.toString()).toBe('9000');
     expect(loss.availableMargin.toString()).toBe('7000');
@@ -135,5 +135,20 @@ describe('funding', () => {
 
   it('scales with size and oracle price', () => {
     expect(fundingCashflow('LONG', d('0.5'), d(100000), '0.0002').toString()).toBe('-10');
+  });
+});
+
+describe('liabilities and holds (Calculation V5.1 CE-01 / CE-02)', () => {
+  it('confirmed due-but-unbooked funding lowers the equity once and the free margin', () => {
+    const m = computeMetrics(d(10000), [leg({ mark: d(90000) })], [], { liabilities: d('0.39') });
+    expect(m.equity.toString()).toBe('9999.61');
+    expect(m.liabilities.toString()).toBe('0.39');
+    expect(m.freeMargin.toString()).toBe('7999.61');
+  });
+  it('valid holds reduce the free margin and the capacity, never below zero', () => {
+    const m = computeMetrics(d(10000), [leg({ mark: d(90000) })], [], { holds: d(500) });
+    expect(m.freeMargin.toString()).toBe('7500');
+    expect(m.availableMargin.toString()).toBe('7500');
+    expect(computeMetrics(d(100), [], [], { holds: d(500) }).freeMargin.toString()).toBe('0');
   });
 });

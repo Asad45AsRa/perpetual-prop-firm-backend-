@@ -55,8 +55,17 @@ export const SETTING_DEFAULTS = {
   },
   payout: {
     profitSplitPct: '80',
-    minPayoutUsd: '50',
-    supportedNetworks: ['TRC20', 'ERC20', 'BEP20'],
+    // Minimum NET amount the trader receives (Risk V5.1 RE-20)
+    minPayoutUsd: '20',
+    // ARBITRUM = native Circle USDC on Arbitrum One (verified on-chain). The older networks stay for existing requests.
+    supportedNetworks: ['ARBITRUM', 'TRC20', 'ERC20', 'BEP20'],
+    // One completed payout per account per this many hours
+    cooldownHours: 24,
+    // Net payouts of ALL accounts of one trader inside a rolling 24 hours
+    traderRollingCapUsd: '10000',
+    // Instant first payout: eligible closed net trading profit >= this share of the Starting Trading Power, first gross <= the cap share
+    instantFirstMinProfitPct: '1',
+    instantFirstMaxGrossPct: '5',
   },
   affiliate: {
     commissionPct: '10',

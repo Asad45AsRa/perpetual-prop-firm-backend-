@@ -50,14 +50,15 @@ const schema = z.object({
   HYPERLIQUID_WS_URL: z.string().default('wss://api.hyperliquid.xyz/ws'),
   LAUNCH_SYMBOLS: z.string().default('BTC,ETH'),
   // Trading is blocked when the order book (or the mark price) is older than this.
-  // STALE_PRICE_MS is the base value. STALE_BOOK_MS / STALE_MARK_MS override it per data type.
+  // Spec (Risk V5.1 RE-11): Mark / Oracle must be <= 5000 ms old, BBO / L2 book must be <= 2000 ms old.
+  // STALE_PRICE_MS is the base value for the Mark / Oracle limit. STALE_BOOK_MS / STALE_MARK_MS override it per data type.
   STALE_PRICE_MS: z.coerce.number().int().min(500).default(5000),
-  STALE_BOOK_MS: z.coerce.number().int().min(500).optional(),
+  STALE_BOOK_MS: z.coerce.number().int().min(500).default(2000),
   STALE_MARK_MS: z.coerce.number().int().min(500).optional(),
   // Spec: a mark price older than this shows the "Delayed" status (trading is still allowed until STALE_MARK_MS)
   DELAYED_MARK_MS: z.coerce.number().int().min(250).default(2000),
-  // Spec: periodic funding cash flow is disabled in v1 (the reference rate is shown but never charged)
-  FUNDING_ENABLED: z.enum(['true', 'false']).default('false'),
+  // Spec (Trading V5.2 / Calculation V5.1 CE-10): hourly virtual funding is ON by default
+  FUNDING_ENABLED: z.enum(['true', 'false']).default('true'),
   // Timeout for every Hyperliquid REST call
   HYPERLIQUID_TIMEOUT_MS: z.coerce.number().int().min(1000).default(8000),
   // Watchdog: reconnect when the Hyperliquid socket is silent for this long
@@ -66,6 +67,15 @@ const schema = z.object({
   WS_PUSH_INTERVAL_MS: z.coerce.number().int().min(50).default(250),
   // How often resting limit / stop / TP / SL orders are checked against the live book
   ORDER_MATCHER_INTERVAL_MS: z.coerce.number().int().min(100).default(500),
+
+  // Admin incident thresholds for a market data outage (Risk V5.1 RE-12): warning after 15 s, critical after 60 s
+  FEED_OUTAGE_ADMIN_MS: z.coerce.number().int().min(1000).default(15_000),
+  FEED_OUTAGE_CRITICAL_MS: z.coerce.number().int().min(1000).default(60_000),
+  // Native Circle USDC on Arbitrum One (Calculation V5.1 INT-03). Used only to VERIFY payout receipts, never to sign.
+  ARBITRUM_RPC_URL: z.string().default(''),
+  ARBITRUM_CHAIN_ID: z.coerce.number().int().default(42161),
+  USDC_ARBITRUM_ADDRESS: z.string().default('0xaf88d065e77c8cC2239327C5EDb3A432268e5831'),
+  PAYOUT_CONFIRMATIONS: z.coerce.number().int().min(1).default(12),
 
   ENABLE_JOBS: boolFromString,
   DAILY_RESET_UTC_HOUR: z.coerce.number().int().min(0).max(23).default(0),
@@ -92,11 +102,8 @@ export const corsOrigins = env.CORS_ORIGINS.split(',').map((s) => s.trim());
 
 // Freshness limits (milliseconds). The mark price moves more slowly than the book on quiet
 // markets, so by default it is allowed to be a little older than the book.
-export const staleBookMs = env.STALE_BOOK_MS ?? env.STALE_PRICE_MS;
+export const staleBookMs = env.STALE_BOOK_MS;
 // Spec: a mark price that is 5 seconds old hard-pauses new price dependent operations.
 export const staleMarkMs = env.STALE_MARK_MS ?? env.STALE_PRICE_MS;
 export const delayedMarkMs = Math.min(env.DELAYED_MARK_MS, staleMarkMs);
 export const fundingEnabled = env.FUNDING_ENABLED === 'true';
-
-
-///Test

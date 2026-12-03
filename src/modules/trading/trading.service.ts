@@ -7,6 +7,7 @@ import { recordHedgeAttempt } from '../risk/abuse.service';
 import { getBreachReview, requestBreachReview } from '../risk/breach-review.service';
 import { evaluateAccount, getPerformanceReport, getRiskStatus, listRiskEvents } from '../risk/risk.service';
 import { computeAccountSnapshot, presentAccountOverview } from './account-snapshot';
+import { listAccountEventsSince, recordAccountEvent } from './account-events';
 import { ACTIVE_STATUSES, cancelOrderRow, lockAccount, submitOrder, type OrderParams, type PriceInput } from './order-engine';
 import { previewOrder, type PreviewInput } from './order-preview';
 import { assertOrderSafety } from './order-safety';
@@ -120,6 +121,8 @@ export async function modifyOrder(
     expiresAt: old.expiresAt,
     positionSide: old.positionSide,
     replaceOrderId: old.id,
+    // A replaced TP / SL keeps its child family (MARKET / LIMIT)
+    exitExecution: old.exitExecution === 'LIMIT' || old.exitExecution === 'MARKET' ? old.exitExecution : undefined,
   });
 }
 
@@ -153,8 +156,9 @@ export async function cancelAllOrders(userId: string, accountId: string, filter:
         ...(market ? { marketId: market.id } : {}),
         ...(filter.side ? { side: filter.side } : {}),
       },
-      data: { status: 'CANCELED', reservedMargin: '0', cancelReason: 'USER_CANCEL_ALL' },
+      data: { status: 'CANCELED', lifecycle: 'CANCELLED', reservedMargin: '0', cancelReason: 'USER_CANCEL_ALL' },
     });
+    if (result.count > 0) await recordAccountEvent(tx, accountId, 'ORDER_CANCELLED', { reason: 'USER_CANCEL_ALL', count: result.count });
     return { canceled: result.count };
   });
   if (outcome.canceled > 0) tradingEvents.accountChanged(accountId, 'cancel');
@@ -279,6 +283,13 @@ export async function getAccountOverview(userId: string, accountId: string) {
   const account = await assertOwner(userId, accountId);
   const snapshot = await prisma.$transaction((tx) => computeAccountSnapshot(tx, accountId));
   return presentAccountOverview(account, snapshot);
+}
+
+// Committed account events after a cursor (private stream replay over HTTP).
+export async function listAccountEvents(userId: string, accountId: string, afterSeq: number, limit = 200) {
+  await assertOwner(userId, accountId);
+  const events = await prisma.$transaction((tx) => listAccountEventsSince(tx, accountId, afterSeq, limit));
+  return { events: events.map((e) => ({ seq: e.seq, type: e.type, payload: e.payload, createdAt: e.createdAt })), lastSeq: events.length ? events[events.length - 1].seq : afterSeq };
 }
 
 // Trade preview for the order ticket: read only, nothing is reserved or written.

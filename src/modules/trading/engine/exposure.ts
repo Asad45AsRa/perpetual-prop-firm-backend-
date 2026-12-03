@@ -5,8 +5,9 @@ import { maintenanceMargin } from './market-policy';
 
 // =====================================================================
 // Pure account metrics and pre-trade exposure checks (cross margin).
-//   Equity              = balance + floating PnL (at mark price)
-//   New-entry capacity  = max(0, min(balance, equity) - used margin - pending margin)
+//   Equity              = balance + floating PnL (at mark price) - confirmed due-but-unbooked liabilities (Calculation V5.1 CE-01)
+//   Free margin         = max(0, min(balance, equity) - used margin - pending margin - valid holds)   (CE-02)
+//   New-entry capacity  = max(0, min(balance, equity) - used margin - pending margin - valid holds)
 //                         (floating losses reduce it, floating GAINS never increase it)
 //   Maintenance margin  = sum of |size| x mark x (0.5 / symbol max leverage) over all open legs
 //   Gross exposure      = sum of |size| x mark over ALL open legs (+ worst case of resting opening orders)
@@ -35,15 +36,25 @@ export interface WorkingExposure {
   reserved: Decimal;
 }
 
+// Inputs that are not part of the legs: confirmed liabilities that are due but not booked yet (funding debits) and approved holds.
+export interface MetricExtras {
+  liabilities?: Decimal;
+  holds?: Decimal;
+}
+
 export interface AccountMetrics {
   balance: Decimal;
   unrealizedPnl: Decimal;
+  // Confirmed due-but-unbooked liabilities already deducted from the equity (0 when none)
+  liabilities: Decimal;
+  // Approved holds already deducted from the free margin (0 when none)
+  holds: Decimal;
   equity: Decimal;
   initialMargin: Decimal;
   // Total maintenance threshold of the account (forced close when equity falls to it)
   maintenanceMargin: Decimal;
   reservedMargin: Decimal;
-  // Classic free margin: equity - initial margin - reserved (can include floating gains, display only)
+  // Authoritative free margin: max(0, min(balance, equity) - initial margin - reserved - holds). Floating gains never raise it.
   freeMargin: Decimal;
   // New-entry margin capacity before clamping (negative = the order cannot be funded)
   marginCapacityRaw: Decimal;
@@ -57,24 +68,28 @@ export interface AccountMetrics {
 
 const sum = (values: Decimal[]) => values.reduce((a, b) => a.plus(b), new Decimal(0));
 
-export function computeMetrics(balance: Decimal, legs: Leg[], working: WorkingExposure[] = []): AccountMetrics {
+export function computeMetrics(balance: Decimal, legs: Leg[], working: WorkingExposure[] = [], extras: MetricExtras = {}): AccountMetrics {
+  const liabilities = extras.liabilities ?? new Decimal(0);
+  const holds = extras.holds ?? new Decimal(0);
   const upl = sum(legs.map((l) => unrealizedPnl(l.side, l.size, l.entryPrice, l.mark)));
   const im = sum(legs.map((l) => l.margin));
   const reserved = sum(working.map((w) => w.reserved));
-  const equity = balance.plus(upl);
+  const equity = balance.plus(upl).minus(liabilities);
   const gross = sum(legs.map((l) => l.size.mul(l.mark)));
   const grossOrders = sum(working.map((w) => w.remaining.mul(w.price)));
   const maintenance = sum(legs.map((l) => maintenanceMargin(l.size.mul(l.mark), l.maxLeverage)));
-  const capacityRaw = Decimal.min(balance, equity).minus(im).minus(reserved);
+  const capacityRaw = Decimal.min(balance, equity).minus(im).minus(reserved).minus(holds);
 
   return {
     balance,
     unrealizedPnl: upl,
+    liabilities,
+    holds,
     equity,
     initialMargin: im,
     maintenanceMargin: maintenance,
     reservedMargin: reserved,
-    freeMargin: equity.minus(im).minus(reserved),
+    freeMargin: Decimal.max(0, capacityRaw),
     marginCapacityRaw: capacityRaw,
     availableMargin: Decimal.max(0, capacityRaw),
     grossExposure: gross,

@@ -7,7 +7,7 @@ import { audit } from '../modules/audit/audit.service';
 import { syncPurchaseWithPlisio } from '../modules/payments/payments.service';
 import { applyPendingFunding, captureFundingBoundary, hourStartOf } from '../modules/markets/funding.service';
 import { runAbuseScan } from '../modules/risk/abuse.service';
-import { runDailyReset, runRiskMonitor } from '../modules/risk/risk.service';
+import { runDailyReset, runForcedCloseWorker, runRiskMonitor } from '../modules/risk/risk.service';
 import { startOrderMatcher, stopOrderMatcher } from '../modules/trading/order-matcher';
 
 // Runs a job and logs failures instead of crashing the process.
@@ -73,6 +73,14 @@ async function cleanupTokens() {
 
 let monitorRunning = false;
 let monitorTimer: NodeJS.Timeout | null = null;
+let forcedRunning = false;
+let forcedTimer: NodeJS.Timeout | null = null;
+
+// Midnight ordering (Calculation V5.1 CE-11): book the funding of the closing hour first, then judge the prior day and open the new one.
+async function dailyResetInOrder() {
+  if (fundingEnabled) await applyPendingFunding();
+  await runDailyReset();
+}
 const tasks: cron.ScheduledTask[] = [];
 
 export function startJobs() {
@@ -89,11 +97,25 @@ export function startJobs() {
     }
   }, 2000);
 
+  // Durable forced closes (breach, maintenance margin, pass resolution): 3 fresh L2 attempts at 0 / 500 / 1000 ms, then the
+  // verified-reference backstop. Every 500 ms, never overlapping with itself.
+  forcedTimer = setInterval(async () => {
+    if (forcedRunning) return;
+    forcedRunning = true;
+    try {
+      await runForcedCloseWorker();
+    } catch (err) {
+      logger.error({ err }, 'Forced close worker failed');
+    } finally {
+      forcedRunning = false;
+    }
+  }, 500);
+
   // Resting limit / stop / TP / SL orders against the live order book
   startOrderMatcher();
 
   const utc = { timezone: 'UTC' };
-  // Spec v1: periodic funding cash flow is disabled (FUNDING_ENABLED=false). The reference rate is only displayed.
+  // Hourly funding is ON by default (V5.1 CE-10); FUNDING_ENABLED=false switches the cash flow off.
   if (fundingEnabled) {
     tasks.push(
       // Funding: snapshot of the open positions exactly on every UTC hour (6-field cron: second 0)
@@ -103,10 +125,12 @@ export function startJobs() {
     );
   }
   // Catch-up: a reset that was missed while the server was down runs now (it skips accounts that already have today's reset)
-  void safe('daily-reset-catchup', () => runDailyReset())();
+  void safe('daily-reset-catchup', dailyResetInOrder)();
 
   tasks.push(
-    cron.schedule(`0 ${env.DAILY_RESET_UTC_HOUR} * * *`, safe('daily-reset', () => runDailyReset()), utc),
+    // Every minute during the reset hour: the reset is idempotent per account and date, and an account whose closing-hour funding is
+    // not booked yet is retried until it is (or 30 minutes passed)
+    cron.schedule(`* ${env.DAILY_RESET_UTC_HOUR} * * *`, safe('daily-reset', dailyResetInOrder), utc),
     cron.schedule('*/5 * * * *', safe('stale-payments', checkStalePayments), utc),
     // Hedging between accounts, copy trading and latency abuse: findings become flags for staff review
     cron.schedule('2-57/5 * * * *', safe('abuse-scan', async () => void (await runAbuseScan())), utc),
@@ -120,5 +144,6 @@ export function startJobs() {
 export function stopJobs() {
   stopOrderMatcher();
   if (monitorTimer) clearInterval(monitorTimer);
+  if (forcedTimer) clearInterval(forcedTimer);
   tasks.forEach((t) => t.stop());
 }

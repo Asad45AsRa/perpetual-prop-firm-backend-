@@ -52,6 +52,10 @@ enum AccountStatus {
   PASSED
   BREACHED
   DISABLED
+  // Evaluation target reached: no new exposure while positions, orders, fees and funding are resolved (Risk V5.1 RE-19)
+  PASS_CANDIDATE
+  // Hard breach persisted: the account is locked (FAILED) and the durable forced close is still running (Risk V5.1 RE-14)
+  CLOSURE_PENDING
 }
 
 enum DailyLossMethod {
@@ -82,6 +86,8 @@ enum OrderType {
   LIMIT
   // Entry stop: opens a position when the trigger price is touched
   STOP_MARKET
+  // Entry stop with its own limit price: the Mark trigger activates a price-limited, all-or-none child (never a Market order)
+  STOP_LIMIT
   // Exit orders attached to an open position (always reduce-only)
   TAKE_PROFIT
   STOP_LOSS
@@ -147,6 +153,15 @@ enum RiskEventType {
   LIQUIDATION
   STALE_PRICE_BLOCK
   MANUAL_LOCK
+  // Durable forced close and backstop workflow (Risk V5.1 RE-14 .. RE-16)
+  FORCED_CLOSE
+  BACKSTOP_PENDING
+  BACKSTOP_SETTLED
+  // A triggered Market TP/SL could not be closed within 30 seconds (Trading V5.2 TE-17)
+  PROTECTIVE_EXIT_PENDING
+  PASS_CANDIDATE
+  // Confirmed funding or a payout moved the equity (audit trail of the decision inputs)
+  FUNDING_BREACH
 }
 
 // Trading behaviour that harms the firm. A flag is only a finding for staff review, never an automatic punishment.
@@ -391,6 +406,12 @@ model TradingAccount {
   statusReason     String?
   // Can only be changed while the account is flat (no positions, no working orders).
   positionMode     PositionMode  @default(ONE_WAY)
+  // Immutable rule snapshot taken at activation (model, stage, original STP, daily / static limits, target, split, exposure
+  // multiple, rule version, fee schedule). Every risk decision reads this, never the live plan (Risk V5.1 RE-03).
+  ruleSnapshot     Json?
+  // Monotonic counter of committed account events (private stream replay cursor) and optimistic account version
+  eventSeq         Int           @default(0)
+  version          Int           @default(1)
   createdAt        DateTime      @default(now())
   updatedAt        DateTime      @updatedAt
 
@@ -404,9 +425,108 @@ model TradingAccount {
   dailySnapshots DailyRiskSnapshot[]
   abuseFlags    AbuseFlag[]
   breachReviews BreachReview[]
+  events        AccountEvent[]
+  holds         AccountHold[]
+  forcedBatches ForcedCloseBatch[]
 
   @@index([userId])
   @@index([status])
+}
+
+// Committed, versioned account events for the private stream (Trading V5.2 TE-29). seq is unique per account, written in the
+// same transaction as the change it describes, so a reconnecting client can replay from its last cursor.
+model AccountEvent {
+  id        String         @id @default(uuid()) @db.Uuid
+  accountId String         @db.Uuid
+  account   TradingAccount @relation(fields: [accountId], references: [id])
+  seq       Int
+  type      String
+  payload   Json
+  createdAt DateTime       @default(now())
+
+  @@unique([accountId, seq])
+  @@index([accountId, createdAt])
+}
+
+// Approved hold on the free margin (Calculation V5.1 CE-02). Released exactly once (unique key + status).
+model AccountHold {
+  id         String         @id @default(uuid()) @db.Uuid
+  accountId  String         @db.Uuid
+  account    TradingAccount @relation(fields: [accountId], references: [id])
+  amount     Decimal        @db.Decimal(20, 8)
+  kind       String
+  refType    String?
+  refId      String?
+  uniqueKey  String         @unique
+  status     String         @default("ACTIVE")
+  createdAt  DateTime       @default(now())
+  releasedAt DateTime?
+
+  @@index([accountId, status])
+}
+
+// Immutable market snapshot that backs a fill or a decision (Trading V5.2 section 15 market_snapshots). One row per distinct checksum.
+model MarketSnapshot {
+  id         String   @id @default(uuid()) @db.Uuid
+  symbol     String
+  source     String   @default("hyperliquid")
+  seq        Int
+  observedAt DateTime?
+  receivedAt DateTime
+  mark       Decimal? @db.Decimal(28, 10)
+  oracle     Decimal? @db.Decimal(28, 10)
+  bestBid    Decimal? @db.Decimal(28, 10)
+  bestAsk    Decimal? @db.Decimal(28, 10)
+  bids       Json
+  asks       Json
+  health     String   @default("OK")
+  checksum   String   @unique
+  createdAt  DateTime @default(now())
+
+  @@index([symbol, receivedAt])
+}
+
+// Durable forced-close workflow of an account (hard breach, maintenance margin or pass resolution). legs holds one entry per
+// position: originalQty, closedQty (committed depth slices), backstopQty, state. attempts <= 3 depth attempts.
+model ForcedCloseBatch {
+  id             String         @id @default(uuid()) @db.Uuid
+  accountId      String         @db.Uuid
+  account        TradingAccount @relation(fields: [accountId], references: [id])
+  // BREACH | MAINTENANCE | PASS
+  kind           String
+  riskEventId    String?        @db.Uuid
+  // IN_PROGRESS | BACKSTOP_REFERENCE_PENDING | COMPLETED
+  state          String         @default("IN_PROGRESS")
+  attempts       Int            @default(0)
+  legs           Json
+  startedAt      DateTime       @default(now())
+  lastAttemptAt  DateTime?
+  pendingSince   DateTime?
+  completedAt    DateTime?
+  // One open batch per account and kind (a retry never starts a second one)
+  uniqueKey      String         @unique
+  evidence       BackstopEvidence[]
+
+  @@index([state, startedAt])
+  @@index([accountId])
+}
+
+// Evidence of a residual backstop settlement or of a pending reference (Risk V5.1 RE-16).
+model BackstopEvidence {
+  id             String           @id @default(uuid()) @db.Uuid
+  batchId        String           @db.Uuid
+  batch          ForcedCloseBatch @relation(fields: [batchId], references: [id])
+  marketId       String           @db.Uuid
+  side           PositionSide
+  residualQty    Decimal          @db.Decimal(28, 10)
+  referencePrice Decimal?         @db.Decimal(28, 10)
+  source         String?
+  // SETTLED | PENDING
+  result         String
+  evidence       Json
+  createdAt      DateTime         @default(now())
+
+  @@index([batchId])
 }
 
 // Market registry. A market only trades when it is enabled AND the live feed is healthy.
@@ -492,6 +612,30 @@ model Order {
   cancelReason  String?
   // Resting limit orders only: the server cancels the order at this time (expiry GTC / 5m / 1h / 24h / 30d)
   expiresAt     DateTime?
+  // TP / SL child execution family: MARKET (partial L2 slices, retried) or LIMIT (all-or-none or pending). limitPrice is the
+  // minimum SELL / maximum BUY of a LIMIT child and is stored separately from triggerPrice.
+  exitExecution String?
+  // Linked protection: the entry that created it, and the OCO group shared by its TP and SL
+  parentOrderId String?       @db.Uuid
+  ocoGroupId    String?       @db.Uuid
+  // Optional TP / SL intents sent with an entry. They are INACTIVE until the entry fills and are never an executable exit before.
+  bracket       Json?
+  // Detailed state machine (RECEIVED, VALIDATING, REJECTED, RESTING, TRIGGER_ARMED, TRIGGERED_LIMIT_PENDING, EXECUTING,
+  // PARTIALLY_FILLED, FILLED, CANCELLED, EXPIRED, PROTECTIVE_EXIT_PENDING, ...). status stays the coarse legacy value.
+  lifecycle     String?
+  // Stable reason while the order waits (for example LIMIT_FULL_DEPTH_UNAVAILABLE)
+  pendingReason String?
+  // Marketability at acceptance and the snapshot used then (maker / taker evidence)
+  acceptedMarketable Boolean?
+  quoteSnapshotId    String?   @db.Uuid
+  // Sequence of the verified Mark event that triggered it, the Mark itself, and the retry bookkeeping of Market exits
+  triggerSeq    Int?
+  triggeredMark Decimal?      @db.Decimal(28, 10)
+  retryCount    Int           @default(0)
+  lastAttemptAt DateTime?
+  nextAttemptAt DateTime?
+  pendingAlertedAt DateTime?
+  version       Int           @default(1)
   createdAt     DateTime    @default(now())
   updatedAt     DateTime    @updatedAt
 
@@ -502,6 +646,8 @@ model Order {
   @@index([marketId, status])
   @@index([accountId, status])
   @@index([status, expiresAt])
+  @@index([ocoGroupId])
+  @@index([parentOrderId])
 }
 
 model Fill {
@@ -526,6 +672,11 @@ model Fill {
   // Time of the order book snapshot used for this fill
   bookTime    DateTime?
   rulesVersion String?
+  // Unique attempt of a retried / forced slice, the market snapshot behind it and why it was classified maker or taker
+  attemptId   String?   @unique
+  snapshotId  String?   @db.Uuid
+  classification String?
+  eventDigest String?
   createdAt   DateTime  @default(now())
 
   @@index([accountId, createdAt])
@@ -548,6 +699,8 @@ model Position {
   margin           Decimal        @default(0) @db.Decimal(20, 8)
   liquidationPrice Decimal?       @db.Decimal(28, 10)
   status           PositionStatus @default(OPEN)
+  // Increases every time the position is opened from flat (funding uses the quantity of the epoch at the hour boundary)
+  epoch            Int            @default(1)
   openedAt         DateTime       @default(now())
   updatedAt        DateTime       @updatedAt
 
@@ -679,6 +832,7 @@ model FundingPayment {
   hourStart   DateTime
   side        PositionSide
   size        Decimal        @db.Decimal(28, 10)
+  epoch       Int            @default(1)
   // Oracle price at the boundary (Hyperliquid oraclePx)
   oraclePrice Decimal?       @db.Decimal(28, 10)
   rate        Decimal?       @db.Decimal(20, 12)
@@ -705,6 +859,18 @@ model Payout {
   network       String
   walletAddress String
   status        PayoutStatus @default(REQUESTED)
+  // Vault split (Calculation V5.1 CE-13): the gross distribution is debited once at the request; trader = gross x split
+  grossAmount   Decimal?     @db.Decimal(20, 8)
+  traderShare   Decimal?     @db.Decimal(20, 8)
+  firmShare     Decimal?     @db.Decimal(20, 8)
+  splitPct      Decimal?     @db.Decimal(10, 4)
+  reservedAt    DateTime?
+  restoredAt    DateTime?
+  // On-chain verification (native USDC on Arbitrum One)
+  chainId       Int?
+  tokenAddress  String?
+  confirmations Int?
+  verifiedAt    DateTime?
   txHash        String?
   explorerUrl   String?
   reviewedById  String?      @db.Uuid

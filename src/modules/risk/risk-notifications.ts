@@ -15,6 +15,7 @@ import { getSetting } from '../settings/settings.service';
 export type RiskOutcomeNotice =
   | { kind: 'BREACHED'; breach: string; accountStatus: string }
   | { kind: 'MARGIN_CLOSE' }
+  | { kind: 'PASS_CANDIDATE' }
   | { kind: 'PASSED'; fundedAccountId: string };
 
 const RULE_LABELS: Record<string, string> = {

@@ -8,12 +8,14 @@ import { postLedgerEntry } from '../ledger/ledger.service';
 import { priceFeed } from '../markets/price-feed';
 import { getSetting } from '../settings/settings.service';
 import { computeAccountSnapshot, type AccountSnapshot } from '../trading/account-snapshot';
+import { recordAccountEvent } from '../trading/account-events';
 import { feeAmount, resolveFeeRate } from '../trading/engine/fees';
 import { cancelActiveOrders, lockAccount as lockAccountRow } from '../trading/order-engine';
 import { tradingEvents } from '../trading/trading-events';
-import { executeMarketOrder } from '../trading/trading.service';
+import { buildRuleSnapshot, rulesOf, type RuleSnapshotJson } from './account-rules';
+import { openBatches, startForcedClose, stepForcedClose, summarizeBatch } from './forced-close.service';
 import { latestBreachEvent } from './breach-review.service';
-import { computeFloors, evaluateRisk, isTargetSettled, latestResetBoundary, reviewDeadlineOf, tradingDateOf, type RiskInput, type RiskResult } from './risk-rules';
+import { computeFloors, evalEligibleNet, evaluateRisk, isEligibleTargetMet, isHardBreach, latestResetBoundary, reviewDeadlineOf, tradingDateOf, type RiskInput, type RiskResult } from './risk-rules';
 import { computePerformanceMetrics } from './performance-metrics';
 import { riskUsage } from './risk-guards';
 import { notifyRiskOutcomes } from './risk-notifications';
@@ -23,15 +25,20 @@ import { notifyRiskOutcomes } from './risk-notifications';
 // Risk engine, challenge evaluation and automatic account restrictions.
 // Rules: Perpeye Trading Terminal v1.0 Complete Implementation Specification (23 Nov 2026), sections 8, 10 and 14.
 //
-// Event priority on every fresh evaluation (spec section 6 / 8):
-//   1. daily / static hard breach  -> fail the account, cancel working orders, close every position at the server mark
-//   2. margin-only forced close    -> only when NOT breached and equity <= total maintenance threshold (account stays ACTIVE)
-//   3. evaluation pass             -> only on the NET settled balance (after exit fees) and with no breach
+// Risk Engine V5.1 (Calculation V5.1, Risk V5.1, Trading V5.2). Event priority on every fresh evaluation:
+//   1. daily / static hard breach  -> the decision and the FAILED status are persisted FIRST, working orders are cancelled, then
+//                                     a durable forced close runs (3 fresh L2 attempts, then a verified-reference backstop)
+//   2. maintenance margin          -> CLOSURE_PENDING while the durable forced close runs, then ACTIVE again (no penalty)
+//   3. evaluation pass             -> PASS_CANDIDATE: flatten, then on the ELIGIBLE closed net
+//                                     (closed PnL - booked fees + min(0, net booked funding)) >= target and no breach: PASSED once,
+//                                     one funded account from the ORIGINAL Starting Trading Power. No minimum trading days.
+// Every rule reads the immutable rule snapshot of the account (never the live plan). Equity includes confirmed unbooked funding.
 // A decision is NEVER taken on a stale mark price: the account is evaluated again with the first fresh mark.
 // Every decision runs inside one transaction that holds the account row lock, and is re-evaluated under that lock,
 // so two simultaneous checks or an order that fills in between can never produce two outcomes.
 // =====================================================================
 
+// Legacy marker (kept for older imports). Since V5.1 a pass is decided on the eligible closed net after the account is flat.
 // Raised inside the pass transaction when the settled balance (after the closing fees) is below the target.
 // The transaction rolls back, so nothing is closed or cancelled for a pass that did not happen.
 class PassNotSettledError extends Error {
@@ -57,19 +64,22 @@ type AccountWithPlan = Prisma.TradingAccountGetPayload<{ include: { plan: true }
 type Outcome =
   | { kind: 'BREACHED'; breach: string; accountStatus: AccountStatus }
   | { kind: 'MARGIN_CLOSE' }
+  | { kind: 'PASS_CANDIDATE' }
   | { kind: 'PASSED'; fundedAccountId: string };
 
 // All marks of the open positions are fresh (a flat account is always evaluable).
 const marksFresh = (snapshot: AccountSnapshot): boolean => snapshot.positions.every((p) => priceFeed.isMarkFresh(p.symbol));
 
 function riskInputOf(account: AccountWithPlan, equity: Decimal, estimatedExitFees?: Decimal): RiskInput {
+  // Immutable rule snapshot of the account; the live plan row is only the fallback of accounts that predate it
+  const rules = rulesOf(account);
   return {
     stage: account.stage,
     startingBalance: toD(account.startingBalance),
     dayStartBalance: toD(account.dayStartBalance),
-    dailyLossPct: toD(account.plan.dailyLossPct),
-    maxDrawdownPct: toD(account.plan.maxDrawdownPct),
-    profitTargetPct: toD(account.plan.profitTargetPct),
+    dailyLossPct: rules.dailyLossPct,
+    maxDrawdownPct: rules.maxDrawdownPct,
+    profitTargetPct: rules.profitTargetPct,
     equity,
     estimatedExitFees,
   };
@@ -93,7 +103,9 @@ function evidenceOf(account: AccountWithPlan, result: RiskResult, snapshot: Acco
     // Both observed values are kept when the equity reached both floors on the same event
     dailyFloorHit: snapshot.equity.lte(result.dailyFloor),
     staticFloorHit: snapshot.equity.lte(result.staticFloor),
-    ruleVersion: account.plan.ruleVersion,
+    ruleVersion: rulesOf(account).ruleVersion,
+    liabilities: snapshot.liabilities.toString(),
+    holds: snapshot.holds.toString(),
     // Kept under the older names as well, so existing admin screens keep working
     dailyLoss: result.dailyLoss.toString(),
     dailyLossLimit: result.dailyLossLimit.toString(),
@@ -110,46 +122,10 @@ function evidenceOf(account: AccountWithPlan, result: RiskResult, snapshot: Acco
   };
 }
 
-// Closes every open position of the account at the SERVER MARK (spec: "close positions at valid server mark").
-// The live mark is used when it is fresh, otherwise the last mark stored with the position. The order book mid is never used.
-// Each close is an ordinary reduce-only taker fill, so the exit fee is booked (there is no separate liquidation penalty).
-async function closeAllPositions(tx: Tx, accountId: string): Promise<ClosedFill[]> {
-  const positions = await tx.position.findMany({
-    where: { accountId, size: { gt: 0 } },
-    include: { market: true },
-  });
-
-  const closed: ClosedFill[] = [];
-  for (const p of positions) {
-    const symbol = p.market.symbol;
-    const live = priceFeed.isMarkFresh(symbol) ? priceFeed.getMark(symbol) : undefined;
-    const mark = live ? live.mark : toD(p.markPrice);
-    const result = await executeMarketOrder(tx, {
-      accountId,
-      symbol,
-      side: p.side === 'LONG' ? 'SELL' : 'BUY',
-      size: toD(p.size),
-      leverage: p.leverage,
-      reduceOnly: true,
-      force: true,
-      priceOverride: { mid: mark, bid: null, ask: null },
-    });
-    for (const f of result.fills) {
-      closed.push({
-        symbol,
-        side: f.side,
-        size: f.size.toString(),
-        price: f.price.toString(),
-        fee: f.fee.toString(),
-        realizedPnl: f.realizedPnl.toString(),
-      });
-    }
-  }
-  return closed;
-}
-
 async function recordEvent(tx: Tx, accountId: string, type: RiskEventType, details: Prisma.InputJsonValue) {
-  await tx.riskEvent.create({ data: { accountId, type, details } });
+  const event = await tx.riskEvent.create({ data: { accountId, type, details } });
+  await recordAccountEvent(tx, accountId, 'RISK', { riskEventId: event.id, type });
+  return event;
 }
 
 // Taker fees that closing every open position at the current marks would cost.
@@ -181,18 +157,51 @@ async function countTradingDays(client: Tx, accountId: string): Promise<number> 
   return Number(rows[0]?.days ?? 0);
 }
 
+// Eligible closed net of an evaluation account (Calculation V5.1 CE-12):
+//   ClosedRealizedTradePnL - BookedTradeFees + min(0, NetBookedFunding)
+// Floating profit, positive funding and payouts never count. Read from the append-only fills and the booked funding rows.
+export async function eligibleNetOf(client: Tx, accountId: string) {
+  const [fills, funding] = await Promise.all([
+    client.fill.aggregate({ where: { accountId }, _sum: { realizedPnl: true, fee: true } }),
+    client.fundingPayment.aggregate({ where: { accountId, appliedAt: { not: null } }, _sum: { amount: true } }),
+  ]);
+  const closedPnl = toD(fills._sum.realizedPnl ?? 0);
+  const fees = toD(fills._sum.fee ?? 0);
+  const netFunding = toD(funding._sum.amount ?? 0);
+  return { closedPnl, fees, netFunding, net: evalEligibleNet(closedPnl, fees, netFunding) };
+}
+
 // ----------------------------- lock / close -----------------------------
 
-// Cancels working orders, closes positions, sets the status and writes the risk event. Runs inside the caller's transaction.
+// Persists the decision FIRST (cancel working orders, new status, risk event), then opens the durable forced close of every
+// open position (3 fresh L2 attempts, then the verified-reference backstop). Runs inside the caller's transaction.
+// The positions may still be open when this returns: the forced-close worker finishes them (runForcedCloseWorker).
 async function applyLock(tx: Tx, accountId: string, status: AccountStatus, eventType: RiskEventType, reason: string, details: Prisma.InputJsonObject, actorId?: string) {
   // Working orders (limits, stops, TP / SL) must not fire after the account is locked
   await cancelActiveOrders(tx, accountId, `RISK_${eventType}`);
-  const closed = await closeAllPositions(tx, accountId);
-  const after = await tx.tradingAccount.update({ where: { id: accountId }, data: { status, statusReason: reason }, select: { balance: true } });
+  await tx.tradingAccount.update({ where: { id: accountId }, data: { status, statusReason: reason } });
 
-  const full: Prisma.InputJsonObject = { ...details, closedFills: closed, balanceAfterClose: toD(after.balance).toString() };
-  await recordEvent(tx, accountId, eventType, full);
-  await audit({ actorId, action: `risk.${eventType.toLowerCase()}`, entity: 'TradingAccount', entityId: accountId, metadata: full }, tx);
+  const event = await recordEvent(tx, accountId, eventType, details);
+  // An open PASS / MAINTENANCE close of the same account continues as a BREACH close (a breach outranks them)
+  await tx.forcedCloseBatch.updateMany({ where: { accountId, state: { not: 'COMPLETED' } }, data: { kind: 'BREACH', riskEventId: event.id } });
+  const batch = await startForcedClose(tx, accountId, 'BREACH', event.id);
+  await audit({ actorId, action: `risk.${eventType.toLowerCase()}`, entity: 'TradingAccount', entityId: accountId, metadata: { ...details, forcedCloseBatchId: batch.id } }, tx);
+  if (batch.state === 'COMPLETED') await completeBatchBookkeeping(tx, batch.id);
+}
+
+// When a batch is completed: the closing fills and the final balance are attached to the risk event that started it
+// (older admin screens read closedFills / balanceAfterClose from the breach event).
+async function completeBatchBookkeeping(tx: Tx, batchId: string) {
+  const batch = await tx.forcedCloseBatch.findUniqueOrThrow({ where: { id: batchId } });
+  const closed = await summarizeBatch(tx, batch);
+  const account = await tx.tradingAccount.findUniqueOrThrow({ where: { id: batch.accountId }, select: { balance: true } });
+  const extra = { closedFills: closed, balanceAfterClose: toD(account.balance).toString(), forcedCloseBatchId: batch.id, forcedCloseCompletedAt: new Date().toISOString() };
+  if (batch.riskEventId) {
+    const event = await tx.riskEvent.findUnique({ where: { id: batch.riskEventId }, select: { details: true } });
+    if (event) await tx.riskEvent.update({ where: { id: batch.riskEventId }, data: { details: { ...((event.details as Prisma.JsonObject) ?? {}), ...extra } } });
+  }
+  await tx.riskEvent.create({ data: { accountId: batch.accountId, type: 'FORCED_CLOSE', details: { kind: batch.kind, attempts: batch.attempts, ...extra } } });
+  await recordAccountEvent(tx, batch.accountId, 'FORCED_CLOSE', { batchId, state: 'COMPLETED', kind: batch.kind });
 }
 
 // Close positions, lock the account and write the risk event (used by admin and system actions).
@@ -222,47 +231,52 @@ export async function lockAccount(
   return applied;
 }
 
-// Margin-only forced close (spec section 8): the account is healthy (no daily / static breach) but its equity fell to the
-// total maintenance threshold. Pending orders are cancelled and every position is closed at the server mark, with NO extra
-// penalty (only the ordinary taker exit fee). The account stays ACTIVE.
+// Maintenance margin forced close (Risk V5.1 RE-14): the account is healthy (no daily / static breach) but its equity fell to the
+// total maintenance threshold. Working orders are cancelled and the account is CLOSURE_PENDING (no new exposure) while the durable
+// forced close runs, with NO extra penalty (only the ordinary taker fee). When flat it returns to ACTIVE.
 async function forceCloseForMargin(tx: Tx, accountId: string, details: Prisma.InputJsonObject) {
   await cancelActiveOrders(tx, accountId, 'RISK_MAINTENANCE_MARGIN');
-  const closed = await closeAllPositions(tx, accountId);
-  const full: Prisma.InputJsonObject = { ...details, closedFills: closed };
-  await recordEvent(tx, accountId, 'LIQUIDATION', full);
-  await audit({ action: 'risk.maintenance_margin_close', entity: 'TradingAccount', entityId: accountId, metadata: full }, tx);
+  await tx.tradingAccount.update({ where: { id: accountId }, data: { status: 'CLOSURE_PENDING', statusReason: 'Maintenance margin forced close' } });
+  const event = await recordEvent(tx, accountId, 'LIQUIDATION', details);
+  const batch = await startForcedClose(tx, accountId, 'MAINTENANCE', event.id);
+  await audit({ action: 'risk.maintenance_margin_close', entity: 'TradingAccount', entityId: accountId, metadata: { ...details, forcedCloseBatchId: batch.id } }, tx);
+  // Everything closed at the first attempt: the account returns to ACTIVE right away (otherwise the worker finishes the batch)
+  if (batch.state === 'COMPLETED') await finalizeBatch(tx, batch.id);
 }
 
-// Challenge passed: the positions were closed and the closing fees booked, the NET settled balance reached the target.
-// Marks the account PASSED and creates the funded account with the ORIGINAL Starting Trading Power (evaluation profit is not carried over).
-async function passChallenge(tx: Tx, account: AccountWithPlan, result: RiskResult, snapshot: AccountSnapshot, exitFees: Decimal): Promise<string> {
+// Challenge passed (Risk V5.1 RE-19): the account is flat and every closing fee / funding row is booked, the ELIGIBLE closed net
+// reached the profit target and there is no breach. The evaluation account is frozen (PASSED, history stays read-only) and exactly
+// ONE funded account is created from the ORIGINAL Starting Trading Power (evaluation profit is never carried over).
+async function passChallenge(tx: Tx, account: AccountWithPlan, result: RiskResult, snapshot: AccountSnapshot, eligible: { closedPnl: Decimal; fees: Decimal; netFunding: Decimal; net: Decimal }): Promise<string> {
   const accountId = account.id;
-  await cancelActiveOrders(tx, accountId, 'CHALLENGE_PASSED');
-  const closed = await closeAllPositions(tx, accountId);
+  const rules = rulesOf(account);
 
-  // Final test on the NET SETTLED balance (flat account: balance = equity). Not enough after the exit fees = no pass, roll back.
-  const settled = toD((await tx.tradingAccount.findUniqueOrThrow({ where: { id: accountId }, select: { balance: true } })).balance);
-  if (!isTargetSettled(settled, result.targetBalance)) throw new PassNotSettledError(settled, result.targetBalance);
+  // Exactly one stage transition: a repeated call returns the funded account that already exists
+  const existing = await tx.tradingAccount.findFirst({ where: { sourceAccountId: accountId, stage: 'FUNDED' }, select: { id: true } });
+  if (existing) return existing.id;
 
   await tx.tradingAccount.update({ where: { id: accountId }, data: { status: 'PASSED', statusReason: 'Profit target reached' } });
 
-  // Challenge to funded transition: the funded account starts at the original Starting Trading Power
+  // The funded account starts again at the ORIGINAL Starting Trading Power and keeps the saved rules of the evaluation account
+  const baseSnapshot = (account.ruleSnapshot as unknown as RuleSnapshotJson | null) ?? (buildRuleSnapshot(account.plan, rules.startingBalance, 'CHALLENGE', rules.profitSplitPct) as unknown as RuleSnapshotJson);
+  const fundedSnapshot = { ...baseSnapshot, stage: 'FUNDED', profitTargetPct: '0', sourceAccountId: accountId, createdAt: new Date().toISOString() };
   const funded = await tx.tradingAccount.create({
     data: {
       userId: account.userId,
       planId: account.planId,
       sourceAccountId: account.id,
       stage: 'FUNDED',
-      startingBalance: account.plan.accountSize,
-      highWaterMark: account.plan.accountSize,
-      dayStartBalance: account.plan.accountSize,
-      dayStartEquity: account.plan.accountSize,
+      startingBalance: rules.startingBalance.toFixed(),
+      highWaterMark: rules.startingBalance.toFixed(),
+      dayStartBalance: rules.startingBalance.toFixed(),
+      dayStartEquity: rules.startingBalance.toFixed(),
+      ruleSnapshot: fundedSnapshot as unknown as Prisma.InputJsonObject,
     },
   });
   await postLedgerEntry(tx, {
     accountId: funded.id,
     type: 'DEPOSIT',
-    amount: toD(account.plan.accountSize),
+    amount: rules.startingBalance,
     refType: 'challenge',
     refId: account.id,
     idempotencyKey: `funded:${funded.id}:initial`,
@@ -273,14 +287,46 @@ async function passChallenge(tx: Tx, account: AccountWithPlan, result: RiskResul
     ...evidenceOf(account, result, snapshot),
     profit: result.profit.toString(),
     targetBalance: result.targetBalance.toString(),
-    estimatedExitFees: exitFees.toString(),
-    netSettledBalance: settled.toString(),
-    closedFills: closed,
+    profitTarget: result.profitTarget.toString(),
+    // Eligible closed net = closed realized PnL - booked trade fees + min(0, net booked funding)
+    eligibleClosedNet: eligible.net.toString(),
+    closedRealizedPnl: eligible.closedPnl.toString(),
+    bookedTradeFees: eligible.fees.toString(),
+    netBookedFunding: eligible.netFunding.toString(),
+    netSettledBalance: snapshot.balance.toString(),
     fundedAccountId: funded.id,
   };
   await recordEvent(tx, accountId, 'PROFIT_TARGET_REACHED', details);
+  await recordAccountEvent(tx, accountId, 'PASS', { fundedAccountId: funded.id });
   await audit({ action: 'risk.challenge_passed', entity: 'TradingAccount', entityId: accountId, metadata: details }, tx);
   return funded.id;
+}
+
+// The target was reached on a projection while positions are still open: PASS_CANDIDATE (Risk V5.1 RE-19). New exposure is blocked,
+// working orders are cancelled and the durable close flattens the account. The pass is decided when it is flat (finalizePass).
+async function enterPassCandidate(tx: Tx, account: AccountWithPlan, result: RiskResult, snapshot: AccountSnapshot, projected: Decimal): Promise<Outcome> {
+  await cancelActiveOrders(tx, account.id, 'PASS_CANDIDATE');
+  await tx.tradingAccount.update({ where: { id: account.id }, data: { status: 'PASS_CANDIDATE', statusReason: 'Profit target projected, positions are being closed' } });
+  const event = await recordEvent(tx, account.id, 'PASS_CANDIDATE', { ...evidenceOf(account, result, snapshot), projectedEligibleNet: projected.toString(), profitTarget: result.profitTarget.toString() });
+  const batch = await startForcedClose(tx, account.id, 'PASS', event.id);
+  // Flat after the first attempt: the pass is decided now (PASSED, failed by a simultaneous breach, or back to ACTIVE)
+  if (batch.state === 'COMPLETED') return (await finalizeBatch(tx, batch.id)) ?? { kind: 'PASS_CANDIDATE' };
+  return { kind: 'PASS_CANDIDATE' };
+}
+
+// Fails the account (hard breach): status, evidence and risk event are persisted FIRST, then the durable forced close starts.
+async function failAccount(tx: Tx, account: AccountWithPlan, result: RiskResult, snapshot: AccountSnapshot): Promise<Outcome> {
+  const status: AccountStatus = account.stage === 'CHALLENGE' ? 'BREACHED' : 'DISABLED';
+  const type: RiskEventType = result.breach === 'DAILY_LOSS' ? 'DAILY_LOSS_BREACH' : 'MAX_DRAWDOWN_BREACH';
+  const evidence = evidenceOf(account, result, snapshot);
+  const breachedAt = new Date();
+  await applyLock(tx, account.id, status, type, `Rule breached: ${result.breach}`, {
+    ...evidence,
+    breachedAt: breachedAt.toISOString(),
+    // The trader may ask for a technical review until this moment (72 hours)
+    reviewDeadline: reviewDeadlineOf(breachedAt).toISOString(),
+  });
+  return { kind: 'BREACHED', breach: result.breach!, accountStatus: status };
 }
 
 // ----------------------------- evaluation -----------------------------
@@ -302,19 +348,9 @@ async function enforceInTx(tx: Tx, accountId: string): Promise<Outcome[]> {
 
     const result = evaluateRisk(riskInputOf(account, snapshot.equity));
 
-    // 1) Hard breach: daily or static floor reached (equality fails the account)
+    // 1) Hard breach: daily or static floor reached (equality fails the account). Persisted first, then the durable forced close.
     if (result.breach) {
-      const status: AccountStatus = account.stage === 'CHALLENGE' ? 'BREACHED' : 'DISABLED';
-      const type: RiskEventType = result.breach === 'DAILY_LOSS' ? 'DAILY_LOSS_BREACH' : 'MAX_DRAWDOWN_BREACH';
-      const evidence = evidenceOf(account, result, snapshot);
-      const breachedAt = new Date();
-      await applyLock(tx, accountId, status, type, `Rule breached: ${result.breach}`, {
-        ...evidence,
-        breachedAt: breachedAt.toISOString(),
-        // The trader may ask for a technical review until this moment (72 hours)
-        reviewDeadline: reviewDeadlineOf(breachedAt).toISOString(),
-      });
-      outcomes.push({ kind: 'BREACHED', breach: result.breach, accountStatus: status });
+      outcomes.push(await failAccount(tx, account, result, snapshot));
       break;
     }
 
@@ -325,15 +361,22 @@ async function enforceInTx(tx: Tx, accountId: string): Promise<Outcome[]> {
       continue;
     }
 
-    // 3) Evaluation target. Tested once per transaction and only before anything else was changed, because a failed
-    //    settlement rolls the whole transaction back.
-    if (round === 0 && result.targetEnabled && snapshot.equity.gte(result.targetBalance)) {
+    // 3) Evaluation target (eligible closed net, no minimum trading days). Never while a funding debit is due but not booked.
+    if (round === 0 && result.targetEnabled && snapshot.equity.gte(result.targetBalance) && snapshot.liabilities.lte(0)) {
       const exitFees = await estimateExitFees(tx, snapshot);
+      const eligible = await eligibleNetOf(tx, accountId);
+      // Projection: closed eligible net + floating PnL - the exit fees of closing everything now
+      const projected = eligible.net.plus(snapshot.unrealizedPnl).minus(exitFees);
+      if (!isEligibleTargetMet(projected, result.profitTarget)) break;
       const net = evaluateRisk(riskInputOf(account, snapshot.equity, exitFees));
-      if (!net.targetReached) break;
-      if ((await countTradingDays(tx, accountId)) < account.plan.minTradingDays) break;
-      const fundedAccountId = await passChallenge(tx, account, net, snapshot, exitFees);
-      outcomes.push({ kind: 'PASSED', fundedAccountId });
+      if (snapshot.positions.length === 0) {
+        // Already flat: the eligible closed net is final
+        if (!isEligibleTargetMet(eligible.net, result.profitTarget)) break;
+        const fundedAccountId = await passChallenge(tx, account, net, snapshot, eligible);
+        outcomes.push({ kind: 'PASSED', fundedAccountId });
+      } else {
+        outcomes.push(await enterPassCandidate(tx, account, net, snapshot, projected));
+      }
     }
     break;
   }
@@ -357,11 +400,8 @@ export async function evaluateAccount(accountId: string) {
 
   const quick = evaluateRisk(riskInputOf(account, snapshot.equity));
   const maintenanceHit = snapshot.positions.length > 0 && snapshot.equity.lte(snapshot.maintenanceMargin);
-  const targetCandidate =
-    !quick.breach &&
-    quick.targetEnabled &&
-    snapshot.equity.gte(quick.targetBalance) &&
-    (account.plan.minTradingDays <= 0 || (await countTradingDays(prisma, accountId)) >= account.plan.minTradingDays);
+  // No minimum trading days (V5.1): the equity reaching the target balance is only the cheap pre-filter, the decision uses the eligible net
+  const targetCandidate = !quick.breach && quick.targetEnabled && snapshot.equity.gte(quick.targetBalance) && snapshot.liabilities.lte(0);
   if (!quick.breach && !maintenanceHit && !targetCandidate) return;
 
   let outcomes: Outcome[];
@@ -380,6 +420,7 @@ export async function evaluateAccount(accountId: string) {
   for (const o of outcomes) {
     if (o.kind === 'BREACHED') logger.warn({ accountId, breach: o.breach, status: o.accountStatus }, 'Account breached and locked');
     else if (o.kind === 'MARGIN_CLOSE') logger.warn({ accountId }, 'Positions force-closed at the maintenance margin threshold');
+    else if (o.kind === 'PASS_CANDIDATE') logger.info({ accountId }, 'Profit target projected, account is flattening (PASS_CANDIDATE)');
     else logger.info({ accountId, fundedAccountId: o.fundedAccountId }, 'Challenge passed');
   }
   // Tell the trader about a breach or a pass: best effort, after the commit, never blocks or fails the risk engine
@@ -409,9 +450,93 @@ export async function runRiskMonitor() {
   }
 }
 
+// ----------------------------- forced close worker -----------------------------
+
+// Final step of a completed batch. MAINTENANCE returns the account to ACTIVE, PASS decides the pass on the ELIGIBLE closed net,
+// BREACH has nothing left to do (the account is already failed).
+async function finalizeBatch(tx: Tx, batchId: string): Promise<Outcome | null> {
+  await completeBatchBookkeeping(tx, batchId);
+  const batch = await tx.forcedCloseBatch.findUniqueOrThrow({ where: { id: batchId } });
+  const account = await tx.tradingAccount.findUnique({ where: { id: batch.accountId }, include: { plan: true } });
+  if (!account) return null;
+
+  if (batch.kind === 'MAINTENANCE') {
+    if (account.status === 'CLOSURE_PENDING') {
+      await tx.tradingAccount.update({ where: { id: account.id }, data: { status: 'ACTIVE', statusReason: null } });
+      await recordAccountEvent(tx, account.id, 'RISK', { maintenanceCloseCompleted: true, batchId });
+    }
+    return { kind: 'MARGIN_CLOSE' };
+  }
+
+  if (batch.kind === 'PASS' && account.status === 'PASS_CANDIDATE') {
+    const snapshot = await computeAccountSnapshot(tx, account.id);
+    const exitFees = ZERO; // flat: nothing left to close
+    const result = evaluateRisk(riskInputOf(account, snapshot.equity, exitFees));
+    // A verified hard breach on the same authoritative state always wins over the pass
+    if (result.breach) return failAccount(tx, account, result, snapshot);
+    const eligible = await eligibleNetOf(tx, account.id);
+    if (snapshot.liabilities.lte(0) && isEligibleTargetMet(eligible.net, result.profitTarget)) {
+      const fundedAccountId = await passChallenge(tx, account, result, snapshot, eligible);
+      return { kind: 'PASSED', fundedAccountId };
+    }
+    // After the real closing costs the target is not met: the evaluation continues
+    await tx.tradingAccount.update({ where: { id: account.id }, data: { status: 'ACTIVE', statusReason: null } });
+    await recordEvent(tx, account.id, 'PASS_CANDIDATE', { outcome: 'TARGET_NOT_REACHED_AFTER_CLOSE', eligibleClosedNet: eligible.net.toString(), profitTarget: result.profitTarget.toString(), fundingDue: snapshot.liabilities.toString() });
+    return null;
+  }
+  return null;
+}
+
+// A breach that appears while a PASS / MAINTENANCE close is running outranks it (the account fails, the same batch continues).
+async function escalateIfBreached(tx: Tx, accountId: string): Promise<Outcome | null> {
+  const account = await tx.tradingAccount.findUnique({ where: { id: accountId }, include: { plan: true } });
+  if (!account || (account.status !== 'PASS_CANDIDATE' && account.status !== 'CLOSURE_PENDING')) return null;
+  const snapshot = await computeAccountSnapshot(tx, accountId);
+  if (!marksFresh(snapshot)) return null;
+  const result = evaluateRisk(riskInputOf(account, snapshot.equity));
+  return result.breach ? failAccount(tx, account, result, snapshot) : null;
+}
+
+// Runs one step of every open forced-close batch (called every 500 ms by the job runner). Safe on several instances: each batch
+// step holds the account row lock and every slice has a unique attemptId.
+export async function runForcedCloseWorker(now: Date = new Date()): Promise<number> {
+  const open = await prisma.$transaction((tx) => openBatches(tx));
+  let progressed = 0;
+  for (const { id, accountId } of open) {
+    try {
+      const outcome = await prisma.$transaction(
+        async (tx) => {
+          await lockAccountRow(tx, accountId);
+          const batch = await tx.forcedCloseBatch.findUnique({ where: { id } });
+          if (!batch || batch.state === 'COMPLETED') return { done: false as const, outcome: null };
+          let escalated: Outcome | null = null;
+          if (batch.kind !== 'BREACH') escalated = await escalateIfBreached(tx, accountId);
+          const step = await stepForcedClose(tx, id, now);
+          if (!step.completed) return { done: false as const, outcome: escalated };
+          const final = await finalizeBatch(tx, id);
+          return { done: true as const, outcome: final ?? escalated };
+        },
+        { timeout: 15_000, maxWait: 5_000 },
+      );
+      progressed++;
+      if (outcome.done || outcome.outcome) {
+        tradingEvents.accountChanged(accountId, 'risk');
+        if (outcome.outcome) void notifyRiskOutcomes(accountId, [outcome.outcome]);
+        // A completed maintenance close or a failed pass can be followed by another rule (fee driven breach)
+        if (outcome.done) await evaluateAccount(accountId).catch((err) => logger.error({ err, accountId }, 'Risk check after forced close failed'));
+      }
+    } catch (err) {
+      logger.error({ err, batchId: id, accountId }, 'Forced close step failed');
+    }
+  }
+  return progressed;
+}
+
 // ----------------------------- daily reset -----------------------------
 
 const RESET_CHUNK = 5;
+// A reset waits at most this long for the funding of the closing hour (then it proceeds and the problem is logged)
+const FUNDING_SETTLE_WAIT_MS = 30 * 60_000;
 
 // Realized balance of the account at a UTC boundary, rebuilt from the append-only ledger (the last entry before the boundary).
 // A late or repeated job therefore gets exactly the same value as an on-time one.
@@ -435,17 +560,26 @@ async function resetOneAccount(accountId: string, boundary: Date, now: Date): Pr
       const account = await tx.tradingAccount.findUnique({ where: { id: accountId }, include: { plan: true } });
       if (!account || account.status !== 'ACTIVE') return false;
 
+      // Midnight ordering (CE-11): 1) the funding of the closing hour is booked, 2) the PRIOR day is judged with the old day-start
+      // floor, 3) only then the new realized balance is snapshotted. A confirmed breach is never reset away.
+      const unsettled = await tx.fundingPayment.count({ where: { accountId, appliedAt: null, hourStart: { lt: boundary } } });
+      if (unsettled > 0 && now.getTime() - boundary.getTime() < FUNDING_SETTLE_WAIT_MS) return false;
+      await enforceInTx(tx, accountId);
+      const stillActive = await tx.tradingAccount.findUniqueOrThrow({ where: { id: accountId }, select: { status: true } });
+      if (stillActive.status !== 'ACTIVE') return false;
+
       const tradingDate = tradingDateOf(boundary);
       const done = await tx.dailyRiskSnapshot.findUnique({ where: { accountId_tradingDate_kind: { accountId, tradingDate, kind: 'DAILY' } }, select: { id: true } });
       if (done) return false;
 
       const snapshot = await computeAccountSnapshot(tx, accountId);
       const dayStart = await realizedBalanceAt(tx, accountId, boundary, toD(account.startingBalance));
+      const rules = rulesOf(account);
       const floors = computeFloors({
         startingBalance: toD(account.startingBalance),
         dayStartBalance: dayStart,
-        dailyLossPct: toD(account.plan.dailyLossPct),
-        maxDrawdownPct: toD(account.plan.maxDrawdownPct),
+        dailyLossPct: rules.dailyLossPct,
+        maxDrawdownPct: rules.maxDrawdownPct,
       });
 
       await tx.dailyRiskSnapshot.create({
@@ -519,11 +653,12 @@ export async function rebaseDailyFloorForPayout(tx: Tx, accountId: string, payou
   if (!account) return false;
 
   const snapshot = await computeAccountSnapshot(tx, accountId);
+  const rules = rulesOf(account);
   const floors = computeFloors({
     startingBalance: toD(account.startingBalance),
     dayStartBalance: snapshot.balance,
-    dailyLossPct: toD(account.plan.dailyLossPct),
-    maxDrawdownPct: toD(account.plan.maxDrawdownPct),
+    dailyLossPct: rules.dailyLossPct,
+    maxDrawdownPct: rules.maxDrawdownPct,
   });
 
   await tx.dailyRiskSnapshot.create({
@@ -572,6 +707,11 @@ export async function getRiskStatus(accountId: string) {
   const snapshot = await prisma.$transaction((tx) => computeAccountSnapshot(tx, accountId));
   const exitFees = await estimateExitFees(prisma, snapshot);
   const r = evaluateRisk(riskInputOf(account, snapshot.equity, exitFees));
+  const rules = rulesOf(account);
+  // Evaluation progress uses the ELIGIBLE closed net (closed PnL - booked fees + min(0, net funding)) plus floating PnL minus the exit fees
+  const eligible = await eligibleNetOf(prisma, accountId);
+  const eligibleProjected = eligible.net.plus(snapshot.unrealizedPnl).minus(exitFees);
+  const targetProgressPct = r.targetEnabled && r.profitTarget.gt(0) ? Decimal.min(100, Decimal.max(0, eligibleProjected.div(r.profitTarget).mul(100))) : new Decimal(0);
   const usage = riskUsage({ dailyLoss: r.dailyLoss, dailyAllowance: r.dailyAllowance, drawdown: r.drawdown, drawdownLimit: r.drawdownLimit });
 
   const [totals, wins, losses, tradingDays] = await Promise.all([
@@ -593,7 +733,7 @@ export async function getRiskStatus(accountId: string) {
     statusReason: account.statusReason,
     asOf: new Date().toISOString(),
     // Rule version of the plan this account was bought with (a later plan change never touches it)
-    ruleVersion: account.plan.ruleVersion,
+    ruleVersion: rules.ruleVersion,
     // Set after a daily / static breach: when, why, and until when a technical review can be requested
     breach: breachEvent
       ? {
@@ -611,7 +751,7 @@ export async function getRiskStatus(accountId: string) {
     equity: snapshot.equity.toString(),
     unrealizedPnl: snapshot.unrealizedPnl.toString(),
     dailyLoss: {
-      ratePct: toD(account.plan.dailyLossPct).toString(),
+      ratePct: rules.dailyLossPct.toString(),
       dayStartBalance: toD(account.dayStartBalance).toString(),
       allowance: r.dailyAllowance.toString(),
       floor: r.dailyFloor.toString(),
@@ -620,7 +760,7 @@ export async function getRiskStatus(accountId: string) {
       lastResetAt: account.lastDailyResetAt ? account.lastDailyResetAt.toISOString() : null,
     },
     staticDrawdown: {
-      ratePct: toD(account.plan.maxDrawdownPct).toString(),
+      ratePct: rules.maxDrawdownPct.toString(),
       limit: r.drawdownLimit.toString(),
       floor: r.staticFloor.toString(),
       room: r.staticRoom.toString(),
@@ -641,15 +781,22 @@ export async function getRiskStatus(accountId: string) {
     },
     profitTarget: {
       enabled: r.targetEnabled,
-      ratePct: toD(account.plan.profitTargetPct).toString(),
+      ratePct: rules.profitTargetPct.toString(),
       targetProfit: r.profitTarget.toString(),
       targetBalance: r.targetBalance.toString(),
       profit: r.profit.toString(),
       estimatedExitFees: exitFees.toString(),
-      netProjected: r.netProjected.toString(),
-      progressPct: r.targetProgressPct.toFixed(2),
-      remaining: Decimal.max(0, r.targetBalance.minus(r.netProjected)).toString(),
-      minTradingDays: account.plan.minTradingDays,
+      // Starting balance + projected eligible net (floating PnL and positive funding are not eligible closed profit)
+      netProjected: rules.startingBalance.plus(eligibleProjected).toString(),
+      progressPct: targetProgressPct.toFixed(2),
+      remaining: Decimal.max(0, r.profitTarget.minus(eligibleProjected)).toString(),
+      // Evaluation-only eligible closed net trading result (closed PnL - booked fees + min(0, net booked funding))
+      eligibleClosedNet: eligible.net.toString(),
+      closedRealizedPnl: eligible.closedPnl.toString(),
+      bookedTradeFees: eligible.fees.toString(),
+      netBookedFunding: eligible.netFunding.toString(),
+      // V5.1: there is no minimum number of trading days. The field stays for older clients and is always 0.
+      minTradingDays: 0,
       tradingDays,
     },
     exposure: {
@@ -662,6 +809,8 @@ export async function getRiskStatus(accountId: string) {
       used: snapshot.marginUsed.toString(),
       reserved: snapshot.reservedMargin.toString(),
       free: snapshot.freeMargin.toString(),
+      liabilities: snapshot.liabilities.toString(),
+      holds: snapshot.holds.toString(),
       available: snapshot.availableMargin.toString(),
       maintenance: snapshot.maintenanceMargin.toString(),
     },

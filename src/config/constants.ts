@@ -1,4 +1,3 @@
-// Roles, admin sections and rights now live in src/modules/rbac/rbac.catalog.ts.
 export { STAFF_ROLES } from '../modules/rbac/rbac.catalog';
 
 // Block explorer links used for payout proof
@@ -9,6 +8,8 @@ export const EXPLORER_TX_URL: Record<string, string> = {
   TRC20: 'https://tronscan.org/#/transaction/',
   BEP20: 'https://bscscan.com/tx/',
   SOL: 'https://solscan.io/tx/',
+  // Native Circle USDC on Arbitrum One (Calculation V5.1 INT-03)
+  ARBITRUM: 'https://arbiscan.io/tx/',
 };
 
 //Asad Ul Islam 

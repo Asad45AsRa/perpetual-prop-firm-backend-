@@ -1,54 +1,53 @@
 import type { Market, Order, OrderSide, OrderStatus, OrderType, PositionSide, Prisma, TimeInForce } from '@prisma/client';
+import { randomUUID } from 'crypto';
 import type { Tx } from '../../config/prisma';
 import { ApiError } from '../../utils/api-error';
+import { sha256 } from '../../utils/crypto';
 import { Decimal, toD, ZERO } from '../../utils/decimal';
 import { postLedgerEntry } from '../ledger/ledger.service';
 import { priceFeed } from '../markets/price-feed';
 import { getSetting } from '../settings/settings.service';
 import { resolveMark } from './account-snapshot';
+import { recordAccountEvent } from './account-events';
 import { applyFill, initialMargin, scaleMarginOnReduce } from './engine/calculations';
+import { stableCodeOf } from './engine/error-codes';
 import { checkNewExposure, computeMetrics, symbolSideNotional, type Leg, type WorkingExposure } from './engine/exposure';
+import { DepthAllocator, floorToStep, planFullFill, planPartialFill, validateBookIntegrity, type FullFillPlanOk, type PartialFillPlan } from './engine/execution';
 import { feeAmount, resolveFeeRate, roundLedger, type LiquidityKind } from './engine/fees';
-import {
-  isMarketable,
-  isTriggered,
-  marketableLimitFillPrice,
-  restingLimitCrossed,
-  triggerFillPrice,
-  type Quote,
-  type TriggerOrderType,
-} from './engine/matching';
-import {
-  isDivergenceExceeded,
-  maxNotionalByLiquidity,
-  ORDER_RATE_PER_MINUTE,
-  ORDER_RATE_PER_SECOND,
-  residualTooSmall,
-} from './engine/market-policy';
+import { isBookMarketable, isTriggered, type Quote, type TriggerOrderType } from './engine/matching';
+import { isDivergenceExceeded, maxNotionalByLiquidity, ORDER_RATE_PER_MINUTE, ORDER_RATE_PER_SECOND, residualTooSmall } from './engine/market-policy';
 import { bestAsk, bestBid, levelsToJson, type BookLevel, type BookSnapshot } from './engine/orderbook';
 import { classifyOrder, closingLegOf, openingSideOf, type Classification } from './engine/positions';
+import { protectiveSchedule, validateBracketLeg, type ProtectiveChildType } from './engine/protective';
 import { checkPrice, checkSize } from './engine/validation';
+import { maxOpeningNotional, maxQtyOf } from './engine/capacity';
 import { computeFloors, isHardBreach, type RiskFloors } from '../risk/risk-rules';
+import { rulesOf } from '../risk/account-rules';
 import { assertNoCrossAccountHedge } from '../risk/abuse-guard';
 
 // =====================================================================
 // Transactional order engine (the only code that creates fills and moves positions).
+// Trading Engine V5.2 / Risk V5.1 / Calculation V5.1.
 //
 // Rules that every path follows:
 //  1. The account row is locked first, so orders of one account run one at a time.
-//  2. All validation happens BEFORE any write. A rejected order leaves the transaction clean.
-//  3. The server MARK price is the only execution price (spec v1.0): market orders fill at the fresh mark with zero
-//     slippage, resting limits fill at their saved limit price, stops fill at the trigger (or at the first fresh mark after
-//     an outage). The order book only decides marketability and the liquidity guard.
-//  4. Balance changes only through the ledger (realized PnL and fee per fill).
-//  5. Cross margin: new-entry capacity = max(0, min(balance, equity) - used margin - pending margin).
-//  6. Entries are all-or-unfilled (no partial opening fills). Closing orders are capped to the open position.
+//  2. All validation happens BEFORE any write. A rejected order leaves the transaction clean (no fee, no fill, no reservation).
+//  3. EXECUTION PRICE = the ordered L2 book (TE-01 / TE-02). A BUY consumes the lowest asks, a SELL the highest bids and the fill
+//     price is the level weighted VWAP. The MARK is used for triggers, PnL and risk only, the ORACLE for funding and the backstop,
+//     candles never prove a fill.
+//  4. Ordinary Market and Limit orders are ALL-OR-NONE. A Market order that cannot be filled in full inside the manual 0.5 percent
+//     Mid bound (every consumed level AND the VWAP) is rejected. A Limit order without full price-qualified depth stays PENDING.
+//     Only protective Market exits and forced-risk exits may fill in partial slices.
+//  5. Balance changes only through the ledger (realized PnL and fee per fill).
+//  6. Cross margin, ONE-WAY only: one net position per symbol. New-entry capacity =
+//     max(0, min(balance, equity) - used margin - pending margin - holds), equity includes confirmed unbooked liabilities.
 //  7. An opening fill is rejected (WOULD_BREACH) when its entry fee would put the equity at or below the daily / static floor.
 //  8. An order that opens the opposite side of a market another account of the same trader holds is rejected (CROSS_ACCOUNT_HEDGE).
 //  9. A retried request (same clientOrderId) always returns the original order, even if the account was locked in the meantime.
+// 10. TP / SL: reduce-only, typed MARKET or LIMIT, linked in an OCO group, armed only after the entry fill committed.
 // =====================================================================
 
-export type PlaceableType = 'MARKET' | 'LIMIT' | 'STOP_MARKET' | 'TAKE_PROFIT' | 'STOP_LOSS';
+export type PlaceableType = 'MARKET' | 'LIMIT' | 'STOP_MARKET' | 'STOP_LIMIT' | 'TAKE_PROFIT' | 'STOP_LOSS';
 export const ACTIVE_STATUSES = ['NEW', 'PARTIALLY_FILLED'] as const;
 const EXIT_TYPES: OrderType[] = ['TAKE_PROFIT', 'STOP_LOSS'];
 const isExit = (t: OrderType) => EXIT_TYPES.includes(t);
@@ -57,6 +56,18 @@ export interface PriceInput {
   mid: Decimal;
   bid: Decimal | null;
   ask: Decimal | null;
+}
+
+// One protective leg sent together with an entry (V5.2 section 4). Inactive until the entry fill commits.
+export interface BracketLegParams {
+  type: ProtectiveChildType;
+  trigger: Decimal;
+  // Minimum SELL (long) / maximum BUY (short) price of a LIMIT child
+  limit?: Decimal | null;
+}
+export interface BracketParams {
+  takeProfit?: BracketLegParams | null;
+  stopLoss?: BracketLegParams | null;
 }
 
 export interface OrderParams {
@@ -76,14 +87,25 @@ export interface OrderParams {
   // Only GTC exists in v1 (IOC / FOK are not enabled); resting limit orders expire at expiresAt
   timeInForce?: TimeInForce;
   expiresAt?: Date | null;
-  // Hedge mode: the leg the order targets
+  // One-way mode: kept for older clients, the leg of a reduce-only order is always derived from its side
   positionSide?: PositionSide | null;
   clientOrderId?: string;
-  // Risk engine closes: skips account / margin / halt checks and accepts a fallback price
+  // Risk engine closes: skips account / margin / halt checks (the order still needs a fresh verified book)
   force?: boolean;
+  // Deprecated (V5.1): a price override can no longer create a fill. Kept so existing callers still compile.
   priceOverride?: PriceInput;
   // Modify = place the replacement and cancel this order in the same transaction
   replaceOrderId?: string;
+  // TAKE_PROFIT / STOP_LOSS child family. MARKET (default) = partial L2 slices with retries, LIMIT = all-or-none or pending.
+  exitExecution?: ProtectiveChildType;
+  // Optional TP / SL intents of an entry order (stored inactive, armed when the entry fills)
+  bracket?: BracketParams | null;
+  // The trader confirmed a disclosed atypical TP / SL setup (trigger already active / inverted)
+  acknowledgeAtypicalBracket?: boolean;
+  // Optimistic account version the client saw (AccountEvent seq). A different value rejects with ACCOUNT_VERSION_CHANGED.
+  expectedAccountVersion?: number;
+  // Maximum quantity of the preview the trader confirmed. A larger size is rejected with ORDER_CAPACITY_EXCEEDED.
+  expectedMaxQty?: Decimal | null;
 }
 
 export interface OrderResult {
@@ -98,8 +120,11 @@ export async function lockAccount(tx: Tx, accountId: string) {
   await tx.$queryRaw`SELECT id FROM "TradingAccount" WHERE id = ${accountId}::uuid FOR UPDATE`;
 }
 
+// Rejections carry the stable specification code in details.stableCode when the legacy code has a spec name.
 const reject = (code: string, message: string, details?: unknown): never => {
-  throw ApiError.unprocessable(code, message, details);
+  const stableCode = stableCodeOf(code);
+  const base = details && typeof details === 'object' ? (details as Record<string, unknown>) : {};
+  throw ApiError.unprocessable(code, message, stableCode && stableCode !== code ? { ...base, stableCode } : details);
 };
 
 // ------------------------------- state ---------------------------------
@@ -121,7 +146,7 @@ interface PosRow {
 export interface EngineState {
   balance: Decimal;
   mode: 'ONE_WAY' | 'HEDGE';
-  // Gross exposure cap as a multiple of CURRENT equity (plan setting: 10, Instant 3)
+  // Gross exposure cap as a multiple of CURRENT equity (plan setting: 10, Instant 3), read from the immutable rule snapshot
   grossMultiple: number;
   // Owner of the account (cross-account hedge guard)
   userId: string;
@@ -131,21 +156,17 @@ export interface EngineState {
   rows: PosRow[];
   // Working opening orders that reserve margin (without the ignored ones)
   working: WorkingExposure[];
+  // Confirmed unbooked funding debits (deducted from equity) and approved holds (deducted from free margin)
+  liabilities: Decimal;
+  holds: Decimal;
   settings: Awaited<ReturnType<typeof getSetting<'trading'>>>;
 }
 
 export async function loadState(tx: Tx, accountId: string, ignore: ReadonlySet<string>): Promise<EngineState> {
-  const [account, positions, orders, settings] = await Promise.all([
+  const [account, positions, orders, settings, pendingFunding, activeHolds] = await Promise.all([
     tx.tradingAccount.findUniqueOrThrow({
       where: { id: accountId },
-      select: {
-        userId: true,
-        balance: true,
-        positionMode: true,
-        startingBalance: true,
-        dayStartBalance: true,
-        plan: { select: { grossExposureMultiple: true, dailyLossPct: true, maxDrawdownPct: true } },
-      },
+      include: { plan: true },
     }),
     tx.position.findMany({ where: { accountId, size: { gt: 0 } }, include: { market: { select: { symbol: true, maxLeverage: true } } } }),
     tx.order.findMany({
@@ -153,18 +174,22 @@ export async function loadState(tx: Tx, accountId: string, ignore: ReadonlySet<s
       include: { market: { select: { symbol: true } } },
     }),
     getSetting('trading'),
+    tx.fundingPayment.findMany({ where: { accountId, appliedAt: null, amount: { lt: 0 } }, select: { amount: true } }),
+    tx.accountHold.findMany({ where: { accountId, status: 'ACTIVE' }, select: { amount: true } }),
   ]);
 
+  // Rules come from the immutable snapshot of the account, never from the live plan row (Risk V5.1 RE-03)
+  const rules = rulesOf(account);
   return {
     balance: toD(account.balance),
     mode: account.positionMode,
-    grossMultiple: account.plan.grossExposureMultiple,
+    grossMultiple: rules.grossExposureMultiple,
     userId: account.userId,
     floors: computeFloors({
       startingBalance: toD(account.startingBalance),
       dayStartBalance: toD(account.dayStartBalance),
-      dailyLossPct: toD(account.plan.dailyLossPct),
-      maxDrawdownPct: toD(account.plan.maxDrawdownPct),
+      dailyLossPct: rules.dailyLossPct,
+      maxDrawdownPct: rules.maxDrawdownPct,
     }),
     rows: positions.map((p) => ({
       id: p.id,
@@ -185,6 +210,8 @@ export async function loadState(tx: Tx, accountId: string, ignore: ReadonlySet<s
       price: toD(o.limitPrice ?? 0),
       reserved: toD(o.reservedMargin),
     })),
+    liabilities: pendingFunding.reduce((s, f) => s.plus(toD(f.amount ?? 0).abs()), ZERO),
+    holds: activeHolds.reduce((s, h) => s.plus(toD(h.amount)), ZERO),
     settings,
   };
 }
@@ -215,14 +242,18 @@ export function reservationFor(remaining: Decimal, price: Decimal, leverage: num
 interface Execution {
   size: Decimal;
   notional: Decimal;
-  // The execution price: the fresh mark, the saved limit price (maker) or the saved trigger price (stop)
+  // The execution price: the level weighted VWAP of the consumed L2 levels (or the verified backstop reference price)
   price: Decimal;
   liquidity: LiquidityKind;
   levels: BookLevel[];
   bookTime: number | null;
   mark: Decimal;
-  // True when part of the fill came from a fallback price (forced closes only)
+  // True for a backstop reference settlement (not an L2 fill)
   synthetic: boolean;
+  // Immutable market snapshot behind the fill, unique attempt id of a retried / forced slice and the maker / taker reason
+  snapshotId?: string | null;
+  attemptId?: string | null;
+  classification?: string;
 }
 
 interface Residual {
@@ -247,7 +278,7 @@ function openingPortion(state: EngineState, order: Order, marketId: string, rows
   const long = rowsAfter.get(rowKey(marketId, 'LONG'));
   const short = rowsAfter.get(rowKey(marketId, 'SHORT'));
   const cls = classifyOrder(
-    state.mode,
+    'ONE_WAY',
     order.side,
     order.positionSide,
     long ? { side: 'LONG', size: long.size } : null,
@@ -273,9 +304,10 @@ function enforceExposure(args: {
   const { state, market, thisMark } = args;
   const legsBefore = legsFromRows(state.rows, market.symbol, thisMark);
   const legsAfter = legsFromRows(args.rowsAfter, market.symbol, thisMark);
+  const extras = { liabilities: state.liabilities, holds: state.holds };
 
-  const before = computeMetrics(state.balance, legsBefore, args.workingBefore);
-  const after = computeMetrics(args.balanceAfter, legsAfter, args.workingAfter);
+  const before = computeMetrics(state.balance, legsBefore, args.workingBefore, extras);
+  const after = computeMetrics(args.balanceAfter, legsAfter, args.workingAfter, extras);
 
   const rejection = checkNewExposure({
     before,
@@ -310,6 +342,10 @@ function enforceExposure(args: {
   });
 }
 
+// Digest of one fill for the forensic audit trail (order, snapshot, every consumed level, fee).
+const digestOf = (orderId: string, exec: Execution, fee: Decimal) =>
+  sha256([orderId, exec.snapshotId ?? '', exec.size.toFixed(), exec.notional.toFixed(), fee.toFixed(), JSON.stringify(levelsToJson(exec.levels))].join('|'));
+
 // Books ONE execution against the account: fill row, position rows, ledger, order status.
 // Every check runs before the first write.
 async function settle(tx: Tx, order: Order, market: Market, exec: Execution, opts: SettleOptions) {
@@ -322,7 +358,8 @@ async function settle(tx: Tx, order: Order, market: Market, exec: Execution, opt
   const shortRow = rowBySide.get('SHORT');
   const toLeg = (r?: (typeof marketRows)[number]) => (r && toD(r.size).gt(0) ? { side: r.side, size: toD(r.size) } : null);
 
-  const cls: Classification = classifyOrder(state.mode, order.side, order.positionSide, toLeg(longRow), toLeg(shortRow), exec.size);
+  // One-way: an order reduces the opposite net position first and opens only the remainder
+  const cls: Classification = classifyOrder('ONE_WAY', order.side, order.positionSide, toLeg(longRow), toLeg(shortRow), exec.size);
   if (cls.exceedsLeg) reject('REDUCE_ONLY_EXCESS', 'Order is larger than the position it would reduce');
   if (order.reduceOnly && cls.openSize.gt(0)) reject('REDUCE_ONLY', 'Reduce-only order would not reduce a position');
 
@@ -333,6 +370,7 @@ async function settle(tx: Tx, order: Order, market: Market, exec: Execution, opt
     makerOverride: market.makerFeeRate,
     takerOverride: market.takerFeeRate,
   });
+  // The fee is charged on the ACTUAL executed notional (sum of price x quantity of the consumed levels)
   const fee = feeAmount(exec.notional, feeRate);
   const price = exec.price;
   const leverage = order.leverage;
@@ -400,6 +438,7 @@ async function settle(tx: Tx, order: Order, market: Market, exec: Execution, opt
       }
     }
 
+    const takerRate = resolveFeeRate({ marketType: market.marketType, liquidity: 'TAKER', schedule: state.settings.fees, makerOverride: market.makerFeeRate, takerOverride: market.takerFeeRate });
     const residualOpen = opts.residual ? openingPortion(state, order, market.id, afterMap, opts.residual.remaining) : ZERO;
     const residualExposure: WorkingExposure[] = residualOpen.gt(0)
       ? [
@@ -408,7 +447,7 @@ async function settle(tx: Tx, order: Order, market: Market, exec: Execution, opt
             side: openingSideOf(order.side),
             remaining: residualOpen,
             price: opts.residual!.price,
-            reserved: reservationFor(residualOpen, opts.residual!.price, leverage, resolveFeeRate({ marketType: market.marketType, liquidity: 'TAKER', schedule: state.settings.fees, makerOverride: market.makerFeeRate, takerOverride: market.takerFeeRate })),
+            reserved: reservationFor(residualOpen, opts.residual!.price, leverage, takerRate),
           },
         ]
       : [];
@@ -441,7 +480,7 @@ async function settle(tx: Tx, order: Order, market: Market, exec: Execution, opt
 
   // ---------------------------- writes ----------------------------
   const dbPrice = price.toDecimalPlaces(10, order.side === 'BUY' ? Decimal.ROUND_UP : Decimal.ROUND_DOWN);
-  const rulesVersion = `${state.settings.rulesVersion}/${market.riskTierVersion}${exec.synthetic ? '+forced-close' : ''}`;
+  const rulesVersion = `${state.settings.rulesVersion}/${market.riskTierVersion}${exec.synthetic ? '+backstop' : ''}`;
 
   const fill = await tx.fill.create({
     data: {
@@ -459,6 +498,10 @@ async function settle(tx: Tx, order: Order, market: Market, exec: Execution, opt
       bookLevels: levelsToJson(exec.levels),
       bookTime: exec.bookTime ? new Date(exec.bookTime) : null,
       rulesVersion,
+      attemptId: exec.attemptId ?? null,
+      snapshotId: exec.snapshotId ?? null,
+      classification: exec.classification ?? null,
+      eventDigest: digestOf(order.id, exec, fee),
     },
   });
 
@@ -475,7 +518,8 @@ async function settle(tx: Tx, order: Order, market: Market, exec: Execution, opt
     await tx.position.upsert({
       where: { accountId_marketId_side: { accountId: order.accountId, marketId: market.id, side: side as PositionSide } },
       create: { accountId: order.accountId, marketId: market.id, side: side as PositionSide, ...data },
-      update: n.wasOpen ? data : { ...data, openedAt: new Date() },
+      // A position opened from flat starts a new epoch (funding uses the quantity of the epoch at the hour boundary)
+      update: n.wasOpen ? data : { ...data, openedAt: new Date(), epoch: { increment: 1 } },
     });
   }
 
@@ -516,33 +560,138 @@ async function settle(tx: Tx, order: Order, market: Market, exec: Execution, opt
     reserved = reservationFor(portion, opts.residual.price, leverage, takerRate);
   }
 
+  const lifecycle = opts.afterStatus === 'FILLED' ? 'FILLED' : order.lifecycle === 'PROTECTIVE_EXIT_PENDING' ? 'PROTECTIVE_EXIT_PENDING' : 'PARTIALLY_FILLED';
   const updated = await tx.order.update({
     where: { id: order.id },
     data: {
       filledSize: newFilled.toFixed(),
       avgFillPrice: avg.toDecimalPlaces(10).toFixed(),
       status: opts.afterStatus,
+      lifecycle,
+      pendingReason: null,
       reservedMargin: reserved.toFixed(),
+      version: { increment: 1 },
       ...(opts.triggeredAt !== undefined ? { triggeredAt: opts.triggeredAt } : {}),
       ...(opts.cancelReason !== undefined ? { cancelReason: opts.cancelReason } : {}),
     },
   });
 
-  // A leg that was closed completely takes its exit orders with it
-  if (cls.closeSide && next.get(cls.closeSide)!.size.lte(0)) {
-    await cancelReduceOnlyOrders(tx, order.accountId, market.id, cls.closeSide, order.id, 'POSITION_CLOSED');
+  // Committed account event (private stream, replay cursor)
+  await recordAccountEvent(tx, order.accountId, 'FILL', {
+    fillId: fill.id,
+    orderId: order.id,
+    symbol: market.symbol,
+    side: order.side,
+    price: dbPrice.toFixed(),
+    size: exec.size.toFixed(),
+    fee: fee.toFixed(),
+    realizedPnl: realizedPnl.toFixed(),
+    liquidity: exec.liquidity,
+    classification: exec.classification ?? null,
+    orderStatus: opts.afterStatus,
+  });
+
+  // A leg that was closed completely takes its exit orders with it; a leg that only shrank shrinks its protection
+  if (cls.closeSide) {
+    if (next.get(cls.closeSide)!.size.lte(0)) {
+      await cancelReduceOnlyOrders(tx, order.accountId, market.id, cls.closeSide, order.id, 'POSITION_CLOSED');
+    } else {
+      await resizeProtection(tx, order.accountId, market.id, cls.closeSide, next.get(cls.closeSide)!.size, order.id);
+    }
+  }
+
+  // The entry filled in full: arm the linked TP / SL bracket exactly once for the quantity that was actually opened
+  if (opts.afterStatus === 'FILLED' && cls.openSide && cls.openSize.gt(0) && order.bracket) {
+    await armBracket(tx, updated, market, cls.openSide, newFilled.gt(0) ? Decimal.min(newFilled, next.get(cls.openSide)!.size) : cls.openSize);
   }
 
   return { fill, order: updated };
 }
 
+// ------------------------- protection (TP / SL / OCO) -------------------------
+
+interface StoredBracketLeg {
+  type: ProtectiveChildType;
+  trigger: string;
+  limit: string | null;
+}
+interface StoredBracket {
+  takeProfit?: StoredBracketLeg | null;
+  stopLoss?: StoredBracketLeg | null;
+  armed?: boolean;
+}
+
+// OCO group of the exits that protect one leg: an existing group is reused, otherwise a new one is created.
+async function ocoGroupFor(tx: Tx, accountId: string, marketId: string, leg: PositionSide): Promise<string> {
+  const existing = await tx.order.findFirst({
+    where: { accountId, marketId, reduceOnly: true, type: { in: EXIT_TYPES }, status: { in: [...ACTIVE_STATUSES] }, ocoGroupId: { not: null }, side: leg === 'LONG' ? 'SELL' : 'BUY' },
+    select: { ocoGroupId: true },
+  });
+  return existing?.ocoGroupId ?? randomUUID();
+}
+
+// Arms the stored bracket of a FILLED entry: one reduce-only TP and / or SL, linked by an OCO group, sized to the opened quantity.
+// Idempotent: the deterministic clientOrderId makes a repeated call (restart, retry) create nothing twice.
+async function armBracket(tx: Tx, parent: Order, market: Market, leg: PositionSide, qty: Decimal) {
+  const bracket = parent.bracket as StoredBracket | null;
+  if (!bracket || bracket.armed) return;
+  const group = randomUUID();
+  const closeSide: OrderSide = leg === 'LONG' ? 'SELL' : 'BUY';
+  const make = async (kind: 'TAKE_PROFIT' | 'STOP_LOSS', l: StoredBracketLeg | null | undefined) => {
+    if (!l) return;
+    const clientOrderId = `bracket:${parent.id}:${kind}`;
+    const exists = await tx.order.findUnique({ where: { accountId_clientOrderId: { accountId: parent.accountId, clientOrderId } }, select: { id: true } });
+    if (exists) return;
+    const child = await tx.order.create({
+      data: {
+        accountId: parent.accountId,
+        marketId: market.id,
+        clientOrderId,
+        side: closeSide,
+        type: kind,
+        status: 'NEW',
+        lifecycle: 'TRIGGER_ARMED',
+        size: qty.toFixed(),
+        triggerPrice: l.trigger,
+        limitPrice: l.type === 'LIMIT' ? l.limit : null,
+        exitExecution: l.type,
+        leverage: parent.leverage,
+        reduceOnly: true,
+        positionSide: leg,
+        timeInForce: 'GTC',
+        parentOrderId: parent.id,
+        ocoGroupId: group,
+      },
+    });
+    await recordAccountEvent(tx, parent.accountId, 'PROTECTION_ARMED', { orderId: child.id, parentOrderId: parent.id, kind, exitExecution: l.type, trigger: l.trigger, limit: l.limit, size: qty.toFixed(), ocoGroupId: group });
+  };
+  await make('TAKE_PROFIT', bracket.takeProfit);
+  await make('STOP_LOSS', bracket.stopLoss);
+  await tx.order.update({ where: { id: parent.id }, data: { bracket: { ...bracket, armed: true } as unknown as Prisma.InputJsonObject } });
+}
+
+// Exit coverage never exceeds the live position (spec: PermittedExitQty). After a reduction every protective order that is
+// larger than the remaining position is cut down to it. A "close the whole position" exit follows the position by itself.
+async function resizeProtection(tx: Tx, accountId: string, marketId: string, leg: PositionSide, positionSize: Decimal, exceptId: string) {
+  const exits = await tx.order.findMany({
+    where: { accountId, marketId, reduceOnly: true, closePosition: false, type: { in: EXIT_TYPES }, status: { in: [...ACTIVE_STATUSES] }, side: leg === 'LONG' ? 'SELL' : 'BUY', id: { not: exceptId } },
+  });
+  for (const o of exits) {
+    const remaining = toD(o.size).minus(toD(o.filledSize));
+    if (remaining.lte(positionSize)) continue;
+    await tx.order.update({ where: { id: o.id }, data: { size: toD(o.filledSize).plus(positionSize).toFixed(), version: { increment: 1 } } });
+  }
+}
+
 // ----------------------------- cancellation ----------------------------
 
 export async function cancelOrderRow(tx: Tx, orderId: string, reason: string) {
-  return tx.order.update({
+  const order = await tx.order.update({
     where: { id: orderId },
-    data: { status: 'CANCELED', reservedMargin: '0', cancelReason: reason },
+    data: { status: 'CANCELED', lifecycle: reason === 'EXPIRED' ? 'EXPIRED' : 'CANCELLED', reservedMargin: '0', cancelReason: reason, version: { increment: 1 } },
   });
+  await recordAccountEvent(tx, order.accountId, reason === 'EXPIRED' ? 'ORDER_EXPIRED' : 'ORDER_CANCELLED', { orderId, reason });
+  return order;
 }
 
 // Cancels working orders of an account. Without a filter it cancels everything (breach, pass, admin lock).
@@ -554,8 +703,9 @@ export async function cancelActiveOrders(
 ) {
   const result = await tx.order.updateMany({
     where: { accountId, status: { in: [...ACTIVE_STATUSES] }, ...filter },
-    data: { status: 'CANCELED', reservedMargin: '0', cancelReason: reason },
+    data: { status: 'CANCELED', lifecycle: 'CANCELLED', reservedMargin: '0', cancelReason: reason },
   });
+  if (result.count > 0) await recordAccountEvent(tx, accountId, 'ORDER_CANCELLED', { reason, count: result.count });
   return result.count;
 }
 
@@ -570,7 +720,7 @@ async function cancelReduceOnlyOrders(tx: Tx, accountId: string, marketId: strin
       side: leg === 'LONG' ? 'SELL' : 'BUY',
       status: { in: [...ACTIVE_STATUSES] },
     },
-    data: { status: 'CANCELED', reservedMargin: '0', cancelReason: reason },
+    data: { status: 'CANCELED', lifecycle: 'CANCELLED', reservedMargin: '0', cancelReason: reason },
   });
 }
 
@@ -578,23 +728,27 @@ async function cancelReduceOnlyOrders(tx: Tx, accountId: string, marketId: strin
 
 export interface LiveQuote {
   book: BookSnapshot;
+  // Verified Mark: triggers, PnL and risk. Never an ordinary fill price.
   mark: Decimal;
-  // When the mark was received (a resting limit order needs a mark that is LATER than its acceptance)
+  // Oracle: hourly funding and the verified backstop reference
+  oracle: Decimal;
+  // When the mark was received
   markAt: number;
+  // Always false since V5.1: a synthetic book can no longer be created
   synthetic: boolean;
 }
 
-const HUGE = new Decimal('1e18');
-
-// The data a fill is allowed to use. Stale data blocks trading (mark older than the hard limit, spec: 5 s);
-// only forced closes (risk engine) may fall back to the last known price.
+// The data a fill is allowed to use (Risk V5.1 RE-11): Mark / Oracle not older than 5000 ms, BBO / L2 book not older than 2000 ms,
+// coherent (positive prices, non negative sizes, sorted, not crossed). There is NO fallback to a stored or overridden price:
+// the arguments force / override / storedMark are accepted for compatibility with older callers and are ignored.
 export function liveQuote(symbol: string, force: boolean, override?: PriceInput, storedMark?: Decimal): LiveQuote {
+  void force;
+  void override;
+  void storedMark;
   const book = priceFeed.getBook(symbol);
   const mark = priceFeed.getMark(symbol);
 
-  if (priceFeed.isFresh(symbol) && book && mark) return { book, mark: mark.mark, markAt: mark.receivedAt, synthetic: false };
-
-  if (!force) {
+  if (!(priceFeed.isFresh(symbol) && book && mark)) {
     reject('MARKET_FEED_STALE', 'Price is outdated, trading is temporarily blocked', {
       feedStatus: priceFeed.feedStatus(symbol),
       bookFresh: priceFeed.isBookFresh(symbol),
@@ -602,41 +756,53 @@ export function liveQuote(symbol: string, force: boolean, override?: PriceInput,
       markAgeMs: priceFeed.markAgeMs(symbol),
     });
   }
-
-  const markValue = (priceFeed.isMarkFresh(symbol) ? mark?.mark : undefined) ?? override?.mid ?? storedMark ?? mark?.mark;
-  if (priceFeed.isBookFresh(symbol) && book && markValue) return { book, mark: markValue, markAt: mark?.receivedAt ?? Date.now(), synthetic: false };
-  if (!override && !markValue) reject('MARKET_FEED_STALE', 'No price is available for this market');
-
-  const mid = override?.mid ?? markValue!;
-  const bid = override?.bid ?? mid;
-  const ask = override?.ask ?? mid;
-  return {
-    book: {
-      symbol,
-      bids: [{ price: bid, size: HUGE }],
-      asks: [{ price: ask, size: HUGE }],
-      receivedAt: Date.now(),
-      exchangeTime: null,
-      seq: 0,
-    },
-    mark: markValue ?? mid,
-    markAt: Date.now(),
-    synthetic: true,
-  };
+  if (!validateBookIntegrity(book!)) {
+    reject('INVALID_MARKET_SNAPSHOT', 'The market snapshot is invalid (crossed or malformed order book), no fill is possible', { symbol });
+  }
+  return { book: book!, mark: mark!.mark, oracle: mark!.oracle, markAt: mark!.receivedAt, synthetic: false };
 }
 
-// One execution of the FULL size at the given price (no slippage model, no partial entry fills).
-function markExecution(quote: LiveQuote, price: Decimal, size: Decimal, liquidity: LiquidityKind): Execution {
-  const level: BookLevel = { price, size };
+// Stores the snapshot behind a decision once (unique checksum) and returns its id (Trading V5.2 section 15 market_snapshots).
+export async function persistSnapshot(tx: Tx, symbol: string, quote: LiveQuote): Promise<string> {
+  const top = (levels: BookLevel[]) => levels.slice(0, 50).map((l) => [l.price.toFixed(), l.size.toFixed()]);
+  const bids = top(quote.book.bids);
+  const asks = top(quote.book.asks);
+  const checksum = sha256([symbol, quote.book.seq, quote.book.receivedAt, quote.markAt, quote.mark.toFixed(), JSON.stringify(bids), JSON.stringify(asks)].join('|'));
+  const row = await tx.marketSnapshot.upsert({
+    where: { checksum },
+    create: {
+      symbol,
+      seq: quote.book.seq,
+      observedAt: quote.book.exchangeTime ? new Date(quote.book.exchangeTime) : null,
+      receivedAt: new Date(quote.book.receivedAt),
+      mark: quote.mark.toFixed(),
+      oracle: quote.oracle.toFixed(),
+      bestBid: bestBid(quote.book)?.toFixed() ?? null,
+      bestAsk: bestAsk(quote.book)?.toFixed() ?? null,
+      bids,
+      asks,
+      checksum,
+    },
+    update: {},
+    select: { id: true },
+  });
+  return row.id;
+}
+
+// One execution built from a validated L2 plan: the VWAP is the price of the fill.
+function executionOf(quote: LiveQuote, plan: Pick<FullFillPlanOk, 'levels' | 'size' | 'notional' | 'vwap'> | (PartialFillPlan & { vwap: Decimal }), liquidity: LiquidityKind, extra: { snapshotId?: string | null; attemptId?: string | null; classification: string }): Execution {
   return {
-    size,
-    notional: size.mul(price),
-    price,
+    size: plan.size,
+    notional: plan.notional,
+    price: plan.vwap,
     liquidity,
-    levels: [level],
+    levels: plan.levels,
     bookTime: quote.book.exchangeTime ?? quote.book.receivedAt,
     mark: quote.mark,
-    synthetic: quote.synthetic,
+    synthetic: false,
+    snapshotId: extra.snapshotId ?? null,
+    attemptId: extra.attemptId ?? null,
+    classification: extra.classification,
   };
 }
 
@@ -657,7 +823,49 @@ function assertLiquidity(symbol: string, side: OrderSide, notional: Decimal) {
   }
 }
 
+// Rejects a failed ALL-OR-NONE plan with the stable reason.
+function rejectPlan(plan: Extract<ReturnType<typeof planFullFill>, { ok: false }>, symbol: string): never {
+  if (plan.failure === 'INVALID_MARKET_SNAPSHOT') return reject('INVALID_MARKET_SNAPSHOT', 'The market snapshot is invalid, no fill is possible', { symbol });
+  return reject('PRICE_PROTECTION_EXCEEDED', 'The full order cannot be filled inside the 0.5 percent price protection of the current Mid. Nothing was executed.', {
+    eligibleSize: plan.eligibleSize.toFixed(),
+    offendingPrice: plan.offendingPrice?.toFixed() ?? null,
+    mid: plan.mid?.toFixed() ?? null,
+  });
+}
+
+// Actionable opening capacity of the ticket (V5.2 section 3): the smallest of margin + fee, gross exposure room, symbol cap and
+// the 10 percent depth cap, floored to the lot step. A non-active account always has zero actionable capacity.
+export function computeCapacity(args: {
+  state: EngineState;
+  market: Market;
+  quote: LiveQuote;
+  side: OrderSide;
+  leverage: number;
+  feeRate: Decimal;
+  referencePrice: Decimal;
+  accountActive: boolean;
+}) {
+  const legs = legsFromRows(args.state.rows, args.market.symbol, args.quote.mark);
+  const before = computeMetrics(args.state.balance, legs, args.state.working, { liabilities: args.state.liabilities, holds: args.state.holds });
+  const symbolBefore = symbolSideNotional(legs, args.state.working, args.market.symbol, openingSideOf(args.side));
+  const symbolRoom = args.market.maxNotionalUsd ? Decimal.max(0, toD(args.market.maxNotionalUsd).minus(symbolBefore)) : null;
+  const exposureRoom = Decimal.max(0, before.equity.mul(args.state.grossMultiple).minus(before.grossWithOrders));
+  const marksVerified = args.state.rows.every((r) => priceFeed.isMarkFresh(r.symbol));
+  const capacity = maxOpeningNotional({
+    freeMargin: before.availableMargin,
+    leverage: args.leverage,
+    feeRate: args.feeRate,
+    exposureRoom,
+    symbolRoom,
+    depthCap: liquidityLimitUsd(args.market.symbol, args.side),
+    accountActionable: args.accountActive && marksVerified,
+  });
+  return { ...capacity, maxQty: maxQtyOf(capacity.maxNotional, args.referencePrice, args.market.sizeStep), before, exposureRoom, symbolRoom };
+}
+
 // ----------------------------- submit order ----------------------------
+
+const ENTRY_TRIGGER_TYPES: OrderType[] = ['STOP_MARKET', 'STOP_LIMIT'];
 
 export async function submitOrder(tx: Tx, params: OrderParams): Promise<OrderResult> {
   await lockAccount(tx, params.accountId);
@@ -676,7 +884,23 @@ export async function submitOrder(tx: Tx, params: OrderParams): Promise<OrderRes
 
   const force = !!params.force;
   const account = await tx.tradingAccount.findUniqueOrThrow({ where: { id: params.accountId }, include: { plan: true } });
-  if (account.status !== 'ACTIVE' && !force) reject('ACCOUNT_NOT_ACTIVE', 'This account cannot trade');
+  const rules = rulesOf(account);
+  const type = params.type;
+  const exit = type === 'TAKE_PROFIT' || type === 'STOP_LOSS';
+  const reduceOnly = exit ? true : params.reduceOnly;
+
+  // Account stage permissions (Risk V5.1 RE-22). Only an ACTIVE account trades. A PASS_CANDIDATE account may still reduce
+  // (positions are being resolved). A failed / closing account has zero capacity: the forced close workflow owns its positions.
+  if (account.status !== 'ACTIVE' && !force) {
+    const allowedReduction = account.status === 'PASS_CANDIDATE' && reduceOnly;
+    if (!allowedReduction) {
+      const breached = account.status === 'BREACHED' || account.status === 'DISABLED' || account.status === 'CLOSURE_PENDING';
+      reject('ACCOUNT_NOT_ACTIVE', 'This account cannot trade', { status: account.status, ...(breached ? { stableCode: 'ACCOUNT_BREACHED' } : {}) });
+    }
+  }
+  if (params.expectedAccountVersion != null && params.expectedAccountVersion !== account.eventSeq) {
+    reject('ACCOUNT_VERSION_CHANGED', 'The account changed since your last view. Refresh and review the order again.', { expected: params.expectedAccountVersion, current: account.eventSeq });
+  }
 
   const market = await tx.market.findUnique({ where: { symbol: params.symbol.toUpperCase() } });
   if (!market || !market.isEnabled) reject('MARKET_DISABLED', 'Market is not available');
@@ -697,20 +921,23 @@ export async function submitOrder(tx: Tx, params: OrderParams): Promise<OrderRes
     ignore.add(replaced.id);
   }
 
-  const type = params.type;
-  const exit = type === 'TAKE_PROFIT' || type === 'STOP_LOSS';
-  const reduceOnly = exit ? true : params.reduceOnly;
-  const mode = account.positionMode;
-
   // ---- order shape ----
   if (type === 'MARKET' && (params.limitPrice || params.triggerPrice)) reject('INVALID_ORDER', 'A market order has no price');
   if (type === 'LIMIT' && !params.limitPrice) reject('INVALID_ORDER', 'A limit order needs a limit price');
+  if (type === 'LIMIT' && params.triggerPrice) reject('INVALID_ORDER', 'A limit order has no trigger price');
   if (type !== 'LIMIT' && params.postOnly) reject('INVALID_ORDER', 'Post-only is only available for limit orders');
   if (params.timeInForce === 'IOC') reject('INVALID_ORDER', 'IOC orders are not enabled in this version');
   if (params.expiresAt && type !== 'LIMIT') reject('INVALID_ORDER', 'Expiry is only available for limit orders');
-  if (type === 'STOP_MARKET' && reduceOnly) reject('INVALID_ORDER', 'Use a stop-loss order to close a position');
+  if (type === 'STOP_MARKET' && (reduceOnly || params.limitPrice)) reject('INVALID_ORDER', reduceOnly ? 'Use a stop-loss order to close a position' : 'A stop market order has no limit price');
+  if (type === 'STOP_LIMIT' && (!params.triggerPrice || !params.limitPrice)) reject('INVALID_ORDER', 'A stop limit order needs a trigger price and a limit price');
+  if (type === 'STOP_LIMIT' && reduceOnly) reject('INVALID_ORDER', 'Use a stop-loss order with a limit child to close a position');
   if ((type === 'STOP_MARKET' || exit) && !params.triggerPrice) reject('INVALID_ORDER', 'A trigger price is required');
   if (params.closePosition && !exit && !reduceOnly) reject('INVALID_ORDER', 'closePosition requires a reduce-only order');
+  // TP / SL child family: MARKET has no limit price, LIMIT needs its own (minimum SELL / maximum BUY) price
+  const exitExecution: ProtectiveChildType | null = exit ? (params.exitExecution ?? (params.limitPrice ? 'LIMIT' : 'MARKET')) : null;
+  if (exit && exitExecution === 'MARKET' && params.limitPrice) reject('INVALID_TP_SL', 'A market take-profit / stop-loss has no limit price');
+  if (exit && exitExecution === 'LIMIT' && !params.limitPrice) reject('INVALID_TP_SL', 'A limit take-profit / stop-loss needs a limit price');
+  if (!exit && params.exitExecution) reject('INVALID_ORDER', 'exitExecution is only for take-profit / stop-loss orders');
 
   // ---- feed, quote and position legs ----
   const marketRows = await tx.position.findMany({ where: { accountId: params.accountId, marketId: mkt.id } });
@@ -720,20 +947,17 @@ export async function submitOrder(tx: Tx, params: OrderParams): Promise<OrderRes
     return r ? { side: leg, size: toD(r.size) } : null;
   };
 
-  // The leg a reduce-only / exit order works on
-  let positionSide: PositionSide | null = params.positionSide ?? null;
-  if (mode === 'HEDGE' && !positionSide) {
-    if (reduceOnly) positionSide = closingLegOf(params.side);
-    else reject('POSITION_SIDE_REQUIRED', 'Hedge mode: choose LONG or SHORT for this order');
-  }
+  // One-way mode (V1): a reduce-only / exit order always works on the leg its side closes. A leftover hedge pair (older accounts)
+  // can only be reduced, never grown.
+  const legacyHedge = !!legRow('LONG') && !!legRow('SHORT');
+  let positionSide: PositionSide | null = null;
   if (reduceOnly || exit) {
     const leg = closingLegOf(params.side);
-    if (positionSide && positionSide !== leg) reject('INVALID_POSITION_SIDE', 'This order side does not reduce that position');
+    if (params.positionSide && params.positionSide !== leg) reject('INVALID_POSITION_SIDE', 'This order side does not reduce that position');
     positionSide = leg;
   }
-  if (mode === 'ONE_WAY' && !reduceOnly && !exit) positionSide = null;
 
-  const quote = liveQuote(mkt.symbol, force, params.priceOverride, marketRows[0] ? toD(marketRows[0].markPrice) : undefined);
+  const quote = liveQuote(mkt.symbol, force);
   const q: Quote = { bid: bestBid(quote.book), ask: bestAsk(quote.book), mark: quote.mark };
 
   // ---- size ----
@@ -752,14 +976,15 @@ export async function submitOrder(tx: Tx, params: OrderParams): Promise<OrderRes
 
   if ((reduceOnly || exit) && !force) {
     if (!heldLeg) reject('NO_POSITION', 'There is no open position to reduce');
-    // Spec: a reduce-only / exit order never reverses or enlarges a position, its size is capped to the open quantity
+    // PermittedExitQty: a reduce-only / exit order never reverses or enlarges a position, its size is capped to the open quantity
     if (!params.closePosition && size.gt(toD(heldLeg!.size))) size = toD(heldLeg!.size);
   }
 
-  const cls = classifyOrder(mode, params.side, positionSide, legState('LONG'), legState('SHORT'), size);
+  const cls = classifyOrder('ONE_WAY', params.side, positionSide, legState('LONG'), legState('SHORT'), size);
   if (cls.exceedsLeg) reject('REDUCE_ONLY_EXCESS', 'Order is larger than the position it would reduce');
   if (reduceOnly && cls.openSize.gt(0)) reject('REDUCE_ONLY', 'Reduce-only order would not reduce a position');
-  const opens = cls.openSize.gt(0) || type === 'STOP_MARKET' || (type === 'LIMIT' && !reduceOnly && mode === 'HEDGE' && cls.openSize.gt(0));
+  const opens = cls.openSize.gt(0) || ENTRY_TRIGGER_TYPES.includes(type);
+  if (opens && legacyHedge && !force) reject('HEDGE_NOT_AVAILABLE', 'Hedge mode is not available. Reduce the old long / short pair of this market to one net position first.');
 
   // New exposure pauses while the book and the mark disagree too much (spec: 0.75 % BTC / ETH / SOL, 1.5 % others)
   if (opens && !force && isDivergenceExceeded(mkt.symbol, priceFeed.divergencePct(mkt.symbol))) {
@@ -778,7 +1003,7 @@ export async function submitOrder(tx: Tx, params: OrderParams): Promise<OrderRes
   }
 
   // ---- leverage, caps, switches ----
-  const leverageCap = Math.min(mkt.maxLeverage, account.plan.maxLeverage);
+  const leverageCap = Math.min(mkt.maxLeverage, rules.maxLeverage);
   if (opens && !force) {
     if (!Number.isInteger(params.leverage) || params.leverage < 1 || params.leverage > leverageCap) {
       reject('LEVERAGE_CAP', `Leverage must be between 1 and ${leverageCap} for ${mkt.symbol}`, { max: leverageCap });
@@ -797,22 +1022,35 @@ export async function submitOrder(tx: Tx, params: OrderParams): Promise<OrderRes
     reject('INVALID_TICK', `Trigger price must be a multiple of ${mkt.priceTick.toString()} (max 5 significant figures)`);
   }
 
-  const refPrice = params.limitPrice ?? quote.mark;
+  const refPrice = params.limitPrice ?? params.triggerPrice ?? quote.mark;
   if (opens && !force && size.mul(refPrice).lt(toD(mkt.minNotionalUsd))) {
     reject('BELOW_MIN_NOTIONAL', `Minimum order value for ${mkt.symbol} is ${mkt.minNotionalUsd.toString()} USD`, { minimum: mkt.minNotionalUsd.toString() });
   }
 
-  // ---- trigger orders: correct side, not already triggered ----
+  // ---- trigger orders: correct side, not already triggered (verified Mark) ----
   if (params.triggerPrice && !force) {
     if (isTriggered(type as TriggerOrderType, params.side, params.triggerPrice, q)) {
       reject('TRIGGER_WOULD_FIRE', 'The trigger price is already reached. Choose a price on the other side of the market.');
     }
   }
 
+  // ---- ticket capacity confirmed by the trader (V5.2: never silently resize a confirmed order) ----
+  if (opens && !force && params.expectedMaxQty && cls.openSize.gt(0)) {
+    const feeProbe = resolveFeeRate({ marketType: mkt.marketType, liquidity: 'TAKER', schedule: settings.fees, makerOverride: mkt.makerFeeRate, takerOverride: mkt.takerFeeRate });
+    const state0 = await loadState(tx, params.accountId, ignore);
+    const cap = computeCapacity({ state: state0, market: mkt, quote, side: params.side, leverage, feeRate: feeProbe, referencePrice: refPrice, accountActive: account.status === 'ACTIVE' });
+    if (cls.openSize.gt(params.expectedMaxQty)) {
+      reject('ORDER_CAPACITY_EXCEEDED', 'The order is larger than the maximum you confirmed. It was not resized.', { confirmedMaxQty: params.expectedMaxQty.toFixed(), currentMaxQty: cap.maxQty.toFixed() });
+    }
+    if (cls.openSize.gt(cap.maxQty)) {
+      reject('CAPACITY_CHANGED', 'The available capacity changed since the preview. Review the new maximum and confirm again.', { currentMaxQty: cap.maxQty.toFixed(), binding: cap.binding });
+    }
+  }
+
   // ---- order count limits ----
-  if (!force && (type === 'LIMIT' || type === 'STOP_MARKET') && !reduceOnly) {
+  if (!force && (type === 'LIMIT' || ENTRY_TRIGGER_TYPES.includes(type)) && !reduceOnly) {
     const openOrders = await tx.order.count({
-      where: { accountId: params.accountId, status: { in: [...ACTIVE_STATUSES] }, reduceOnly: false, type: { in: ['LIMIT', 'STOP_MARKET'] }, id: { notIn: [...ignore] } },
+      where: { accountId: params.accountId, status: { in: [...ACTIVE_STATUSES] }, reduceOnly: false, type: { in: ['LIMIT', 'STOP_MARKET', 'STOP_LIMIT'] }, id: { notIn: [...ignore] } },
     });
     if (openOrders >= settings.maxOpenOrders) reject('OPEN_ORDER_LIMIT', `At most ${settings.maxOpenOrders} open orders are allowed`);
   }
@@ -848,20 +1086,66 @@ export async function submitOrder(tx: Tx, params: OrderParams): Promise<OrderRes
     if (legs >= settings.maxPositionLegs) reject('OPEN_POSITION_LIMIT', `At most ${settings.maxPositionLegs} open positions are allowed`);
   }
 
-  // ---- limit orders: marketability at acceptance and post-only ----
-  const marketable = type === 'LIMIT' ? isMarketable(params.side, params.limitPrice!, q) : false;
+  // ---- attached TP / SL bracket: validated together with the entry, stored INACTIVE ----
+  let storedBracket: StoredBracket | null = null;
+  if (params.bracket && (params.bracket.takeProfit || params.bracket.stopLoss)) {
+    if (reduceOnly || exit || cls.closeSize.gt(0) || cls.openSize.lte(0) && !ENTRY_TRIGGER_TYPES.includes(type)) {
+      reject('INVALID_TP_SL', 'A TP / SL bracket can only be attached to an order that opens a position');
+    }
+    const leg = openingSideOf(params.side);
+    const issues: string[] = [];
+    const store = (kind: 'TAKE_PROFIT' | 'STOP_LOSS', l?: BracketLegParams | null): StoredBracketLeg | null => {
+      if (!l) return null;
+      const found = validateBracketLeg(kind, leg, l, refPrice).filter((i) => !(params.acknowledgeAtypicalBracket && (i === 'TP_DIRECTION_INVALID' || i === 'SL_DIRECTION_INVALID')));
+      issues.push(...found.map((i) => `${kind}:${i}`));
+      if (!checkPrice(l.trigger, pricePrecisionRules)) issues.push(`${kind}:INVALID_TICK`);
+      if (l.limit && !checkPrice(l.limit, pricePrecisionRules)) issues.push(`${kind}:INVALID_TICK`);
+      return { type: l.type, trigger: l.trigger.toFixed(), limit: l.type === 'LIMIT' && l.limit ? l.limit.toFixed() : null };
+    };
+    storedBracket = { takeProfit: store('TAKE_PROFIT', params.bracket.takeProfit), stopLoss: store('STOP_LOSS', params.bracket.stopLoss), armed: false };
+    // The whole entry + bracket is refused: no silent unprotected entry from a bracket the trader asked for
+    if (issues.length > 0) reject('INVALID_TP_SL', 'The take-profit / stop-loss setup is invalid. Correct it or confirm the atypical setup.', { issues });
+  }
+
+  // ---- limit orders: marketability against the verified BOOK at acceptance, and post-only ----
+  const marketable = type === 'LIMIT' ? isBookMarketable(params.side, params.limitPrice!, q) : false;
   if (type === 'LIMIT' && params.postOnly && marketable) {
     reject('POST_ONLY_WOULD_TAKE', 'A post-only order would execute immediately. Choose a price that rests in the book.');
   }
 
   // ---- execution plan of an order that fills now (validated before anything is written) ----
-  // Market: the fresh mark. Marketable limit: the fresh mark, never worse than the limit. Both are TAKER fills of the full size.
+  //   Market (manual, incl. manual close): the FULL size on L2 levels inside the 0.5 percent Mid bound, or rejected
+  //   Marketable Limit: the FULL size at the limit or better, taker; without full depth it stays pending (no partial fill)
+  //   Forced / risk Market: partial L2 slices (no manual guard), see executeForcedSlice for the durable workflow
   let planned: Execution | null = null;
-  if (type === 'MARKET' || marketable) {
-    const price = type === 'MARKET' ? quote.mark : marketableLimitFillPrice(params.side, params.limitPrice!, quote.mark);
-    planned = markExecution(quote, price, size, 'TAKER');
-    if (cls.openSize.gt(0) && !force) assertLiquidity(mkt.symbol, params.side, cls.openSize.mul(price));
+  let pendingReason: string | null = null;
+  let snapshotId: string | null = null;
+  if (type === 'MARKET' && !force) {
+    const plan = planFullFill(quote.book, params.side, size, { manualGuard: true });
+    if (!plan.ok) rejectPlan(plan, mkt.symbol);
+    const okPlan = plan as FullFillPlanOk;
+    if (cls.openSize.gt(0)) assertLiquidity(mkt.symbol, params.side, cls.openSize.mul(okPlan.vwap));
+    snapshotId = await persistSnapshot(tx, mkt.symbol, quote);
+    planned = executionOf(quote, okPlan, 'TAKER', { snapshotId, classification: 'MARKET_TAKER' });
+  } else if (type === 'MARKET' && force) {
+    const part = planPartialFill(quote.book, params.side, size);
+    if (part.size.lte(0) || !part.vwap) reject('FORCED_CLOSE_NO_DEPTH', 'The verified book has no depth for this close right now');
+    snapshotId = await persistSnapshot(tx, mkt.symbol, quote);
+    planned = executionOf(quote, { ...part, vwap: part.vwap! }, 'TAKER', { snapshotId, classification: 'FORCED_SLICE' });
+  } else if (type === 'LIMIT' && marketable) {
+    const plan = planFullFill(quote.book, params.side, size, { limitPrice: params.limitPrice });
+    if (plan.ok) {
+      if (cls.openSize.gt(0) && !force) assertLiquidity(mkt.symbol, params.side, cls.openSize.mul(plan.vwap));
+      snapshotId = await persistSnapshot(tx, mkt.symbol, quote);
+      planned = executionOf(quote, plan, 'TAKER', { snapshotId, classification: 'MARKETABLE_LIMIT_TAKER' });
+    } else if (plan.failure === 'INVALID_MARKET_SNAPSHOT') {
+      rejectPlan(plan, mkt.symbol);
+    } else {
+      // Marketable but the full eligible depth is not there: PENDING, no fee, no fill, reservation retained
+      pendingReason = 'LIMIT_FULL_DEPTH_UNAVAILABLE';
+    }
   }
+  if (type === 'LIMIT' && !planned) snapshotId = snapshotId ?? (await persistSnapshot(tx, mkt.symbol, quote));
 
   // ----------------------------- create the order -----------------------------
   const order = await tx.order.create({
@@ -872,6 +1156,7 @@ export async function submitOrder(tx: Tx, params: OrderParams): Promise<OrderRes
       side: params.side,
       type,
       status: 'NEW',
+      lifecycle: planned ? 'EXECUTING' : type === 'LIMIT' ? 'RESTING' : 'TRIGGER_ARMED',
       size: size.toFixed(),
       limitPrice: params.limitPrice?.toFixed(),
       triggerPrice: params.triggerPrice?.toFixed(),
@@ -881,22 +1166,34 @@ export async function submitOrder(tx: Tx, params: OrderParams): Promise<OrderRes
       positionSide,
       timeInForce: 'GTC',
       postOnly: !!params.postOnly,
+      exitExecution,
+      bracket: storedBracket ? (storedBracket as unknown as Prisma.InputJsonObject) : undefined,
+      pendingReason,
+      acceptedMarketable: type === 'LIMIT' ? marketable : undefined,
+      quoteSnapshotId: snapshotId,
       // Resting limit orders expire at this time (null = good till cancelled)
-      expiresAt: type === 'LIMIT' && !marketable ? (params.expiresAt ?? null) : null,
+      expiresAt: type === 'LIMIT' && !planned ? (params.expiresAt ?? null) : null,
+      // TP / SL of one position share an OCO group (TP and SL of the same leg cancel / resize each other)
+      ocoGroupId: exit && positionSide ? await ocoGroupFor(tx, params.accountId, mkt.id, positionSide) : undefined,
     },
   });
+  await recordAccountEvent(tx, params.accountId, 'ORDER_ACCEPTED', { orderId: order.id, symbol: mkt.symbol, side: params.side, type, size: size.toFixed(), pendingReason, lifecycle: order.lifecycle });
 
   const fills: OrderResult['fills'] = [];
   let current = order;
   const settleOpts = { enforce: !force, ignoreOrderIds: ignore };
 
   if (planned) {
-    const result = await settle(tx, order, mkt, planned, { ...settleOpts, afterStatus: 'FILLED', residual: null });
+    const partial = type === 'MARKET' && force && planned.size.lt(size);
+    const result = await settle(tx, order, mkt, planned, { ...settleOpts, afterStatus: partial ? 'PARTIALLY_FILLED' : 'FILLED', residual: null });
     fills.push(result.fill);
     current = result.order;
   } else if (type === 'LIMIT') {
-    // Not marketable: the order rests until a later fresh mark crosses the limit (reserves margin when it opens)
+    // Not (fully) executable now: the order rests until a later fresh book proves the FULL quantity at its price
     current = await restOrder(tx, order, mkt, ignore, force, quote.mark);
+  } else if (type === 'STOP_LIMIT') {
+    // The trigger child is only created by the Mark trigger. Until then it reserves nothing (it is revalidated and reserved then).
+    current = order;
   }
   // STOP_MARKET, TAKE_PROFIT and STOP_LOSS stay armed (NEW) until the matcher triggers them.
 
@@ -904,8 +1201,9 @@ export async function submitOrder(tx: Tx, params: OrderParams): Promise<OrderRes
   if (replaced) {
     await tx.order.update({
       where: { id: replaced.id },
-      data: { status: 'CANCELED', reservedMargin: '0', cancelReason: `REPLACED_BY:${order.id}` },
+      data: { status: 'CANCELED', lifecycle: 'CANCELLED', reservedMargin: '0', cancelReason: `REPLACED_BY:${order.id}`, version: { increment: 1 } },
     });
+    await recordAccountEvent(tx, params.accountId, 'ORDER_CANCELLED', { orderId: replaced.id, reason: `REPLACED_BY:${order.id}` });
   }
 
   return { order: current, fills, duplicate: false };
@@ -940,7 +1238,9 @@ async function restOrder(tx: Tx, order: Order, market: Market, ignore: ReadonlyS
       checkBreach: false,
     });
   }
-  return tx.order.update({ where: { id: order.id }, data: { reservedMargin: reserved.toFixed() } });
+  const updated = await tx.order.update({ where: { id: order.id }, data: { reservedMargin: reserved.toFixed() } });
+  if (order.pendingReason) await recordAccountEvent(tx, order.accountId, 'ORDER_PENDING', { orderId: order.id, reason: order.pendingReason });
+  return updated;
 }
 
 // ------------------------- working orders (matcher) --------------------
@@ -951,16 +1251,30 @@ export interface WorkingOutcome {
 }
 
 export interface WorkingContext {
-  // True for the first fresh mark after a data outage (or after a restart): stops then fill at that mark
+  // Kept for older callers. Since V5.1 no price is derived from an outage mark: a fill always needs fresh verified L2 depth.
   afterGap: boolean;
+  // Shared depth of the current snapshot (TE-26): competing virtual orders of one sweep never claim the same simulated depth
+  allocator?: DepthAllocator;
 }
 
-// Evaluates ONE working order against the live market (called by the order matcher inside a transaction):
-//  * resting limit : fills in full at its saved limit price (maker) when a fresh mark that arrived AFTER the order
-//                    was accepted crosses the limit and the liquidity guard still passes
-//  * stop / TP / SL: fires when the MARK touches the trigger. Fill price = trigger price, or the first fresh mark
-//                    after an outage. Exits are capped to the open position.
-//  * expiry        : a resting limit order past its expiry is cancelled and its margin reservation is released
+// Stores the reason an order waits, once per change (no event spam).
+async function markPending(tx: Tx, order: Order, reason: string) {
+  if (order.pendingReason === reason) return;
+  await tx.order.update({ where: { id: order.id }, data: { pendingReason: reason, version: { increment: 1 } } });
+  await recordAccountEvent(tx, order.accountId, 'ORDER_PENDING', { orderId: order.id, reason });
+}
+
+// Evaluates ONE working order against the live verified market (called by the order matcher inside a transaction):
+//  * resting / marketable limit : fills in FULL (all-or-none) when the verified L2 book shows the whole remaining quantity at the
+//                                 limit or better. Maker only when it was genuinely resting at acceptance, otherwise taker.
+//                                 No full depth = stays PENDING (no fee, no partial fill, reservation retained).
+//  * stop market entry          : the Mark triggers it, then it is an ordinary Market order (full-or-reject, 0.5 percent guard).
+//  * stop limit entry           : the Mark activates exactly one price-limited all-or-none child (never converted to Market).
+//  * TP / SL, Market child      : the Mark triggers, reduce-only L2 slices (partial allowed), retried 0 / 500 / 1000 ms, then
+//                                 once per second up to 30 s, then PROTECTIVE_EXIT_PENDING (once per 5 s, never abandoned).
+//  * TP / SL, Limit child       : the Mark triggers a price-limited reduce-only child: all-or-none or pending, never Market.
+//  * OCO                        : an SL trigger cancels the sibling TP at once, a TP keeps the SL armed (resized by the position).
+//  * expiry                     : a resting limit order past its expiry is cancelled and its reservation released once.
 export async function processWorkingOrder(tx: Tx, orderId: string, ctx: WorkingContext): Promise<WorkingOutcome> {
   const none: WorkingOutcome = { filled: ZERO };
   const peek = await tx.order.findUnique({ where: { id: orderId }, select: { accountId: true } });
@@ -972,7 +1286,8 @@ export async function processWorkingOrder(tx: Tx, orderId: string, ctx: WorkingC
   if (!order || !ACTIVE_STATUSES.includes(order.status as 'NEW')) return none;
 
   const account = await tx.tradingAccount.findUniqueOrThrow({ where: { id: order.accountId }, select: { status: true } });
-  if (account.status !== 'ACTIVE') {
+  // Hard breach / closure outranks every ordinary protective or pending order (the forced close workflow owns the positions)
+  if (account.status !== 'ACTIVE' && !(account.status === 'PASS_CANDIDATE' && order.reduceOnly)) {
     await cancelOrderRow(tx, order.id, 'ACCOUNT_INACTIVE');
     return none;
   }
@@ -996,18 +1311,20 @@ export async function processWorkingOrder(tx: Tx, orderId: string, ctx: WorkingC
   }
   if (opening && (await getSetting('killSwitches')).pauseTrading) return none;
 
-  // No fills and no triggers on stale data
-  const book = priceFeed.getBook(market.symbol);
+  // No fills and no triggers on stale or invalid data (Mark / Oracle <= 5 s, BBO / L2 <= 2 s)
+  const rawBook = priceFeed.getBook(market.symbol);
   const mark = priceFeed.getMark(market.symbol);
-  if (!book || !mark || !priceFeed.isFresh(market.symbol)) return none;
+  if (!rawBook || !mark || !priceFeed.isFresh(market.symbol) || !validateBookIntegrity(rawBook)) return none;
   // New entries wait while the book and the mark disagree too much (exits stay possible)
   if (opening && isDivergenceExceeded(market.symbol, priceFeed.divergencePct(market.symbol))) return none;
-  const quote: LiveQuote = { book, mark: mark.mark, markAt: mark.receivedAt, synthetic: false };
-  const q: Quote = { bid: bestBid(book), ask: bestAsk(book), mark: mark.mark };
+  const quote: LiveQuote = { book: rawBook, mark: mark.mark, oracle: mark.oracle, markAt: mark.receivedAt, synthetic: false };
+  const q: Quote = { bid: bestBid(rawBook), ask: bestAsk(rawBook), mark: mark.mark };
+  // Depth that earlier orders of this sweep already claimed is not available again
+  const book = ctx.allocator ? ctx.allocator.remainingBook(rawBook) : rawBook;
 
   const remaining = toD(order.size).minus(toD(order.filledSize));
-  if (remaining.lte(0)) {
-    await tx.order.update({ where: { id: order.id }, data: { status: 'FILLED', reservedMargin: '0' } });
+  if (remaining.lte(0) && !order.closePosition) {
+    await tx.order.update({ where: { id: order.id }, data: { status: 'FILLED', lifecycle: 'FILLED', reservedMargin: '0' } });
     return none;
   }
 
@@ -1015,8 +1332,15 @@ export async function processWorkingOrder(tx: Tx, orderId: string, ctx: WorkingC
     if (!(err instanceof ApiError)) throw err;
     await tx.order.update({
       where: { id: order.id },
-      data: { status: final, reservedMargin: '0', ...(final === 'REJECTED' ? { rejectReason: err.code } : { cancelReason: err.code }) },
+      data: {
+        status: final,
+        lifecycle: final === 'REJECTED' ? 'REJECTED' : 'CANCELLED',
+        reservedMargin: '0',
+        version: { increment: 1 },
+        ...(final === 'REJECTED' ? { rejectReason: err.code } : { cancelReason: err.code }),
+      },
     });
+    await recordAccountEvent(tx, order.accountId, final === 'REJECTED' ? 'ORDER_REJECTED' : 'ORDER_CANCELLED', { orderId: order.id, reason: err.code, stableCode: stableCodeOf(err.code) ?? null });
     return none;
   };
 
@@ -1032,61 +1356,233 @@ export async function processWorkingOrder(tx: Tx, orderId: string, ctx: WorkingC
     return none;
   }
 
-  // ---------------------------- resting limit ----------------------------
-  if (order.type === 'LIMIT') {
-    const limit = toD(order.limitPrice!);
-    // The order must survive at least one later fresh market update before it can fill
-    if (mark.receivedAt <= order.createdAt.getTime()) return none;
-    if (!restingLimitCrossed(order.side, limit, mark.mark)) return none;
+  const isTriggerType = order.type === 'STOP_MARKET' || order.type === 'STOP_LIMIT' || order.type === 'TAKE_PROFIT' || order.type === 'STOP_LOSS';
+  const exitLimitChild = isExit(order.type) && order.exitExecution === 'LIMIT';
+  let current = order;
 
-    // Entries are all-or-unfilled. A reduce-only limit is capped to the open position.
-    let want = order.reduceOnly ? Decimal.min(remaining, legSize) : remaining;
-    const step = toD(market.sizeStep);
-    if (step.gt(0)) want = want.div(step).floor().mul(step);
-    if (want.lte(0)) return none;
+  // ---------------------------- Mark trigger ----------------------------
+  let justTriggered = false;
+  if (isTriggerType && !order.triggeredAt) {
+    if (!isTriggered(order.type as TriggerOrderType, order.side, toD(order.triggerPrice!), q)) return none;
+    justTriggered = true;
+    const limitFamily = order.type === 'STOP_LIMIT' || exitLimitChild;
+    current = await tx.order.update({
+      where: { id: order.id },
+      data: {
+        triggeredAt: new Date(),
+        triggerSeq: rawBook.seq,
+        triggeredMark: mark.mark.toFixed(),
+        lifecycle: limitFamily ? 'TRIGGERED_LIMIT_PENDING' : 'EXECUTING',
+        // Passivity of a limit child is judged at the trigger event: a child that does not cross the book yet is genuinely resting
+        acceptedMarketable: limitFamily ? isBookMarketable(order.side, toD(order.limitPrice!), q) : undefined,
+        quoteSnapshotId: await persistSnapshot(tx, market.symbol, quote),
+        version: { increment: 1 },
+      },
+    });
+    await recordAccountEvent(tx, order.accountId, 'ORDER_TRIGGERED', { orderId: order.id, type: order.type, triggerPrice: order.triggerPrice?.toString() ?? null, mark: mark.mark.toFixed(), exitExecution: order.exitExecution });
+    // OCO: a triggered stop loss atomically cancels the conflicting take-profit (even a pending TP limit child)
+    if (order.type === 'STOP_LOSS' && order.ocoGroupId) {
+      await tx.order.updateMany({
+        where: { ocoGroupId: order.ocoGroupId, id: { not: order.id }, type: 'TAKE_PROFIT', status: { in: [...ACTIVE_STATUSES] } },
+        data: { status: 'CANCELED', lifecycle: 'CANCELLED', reservedMargin: '0', cancelReason: 'OCO_SL_TRIGGERED' },
+      });
+    }
+  }
 
-    // The liquidity guard is checked again at the moment of the fill; the order keeps waiting when it fails
-    if (opening) {
-      const cap = liquidityLimitUsd(market.symbol, order.side);
-      if (!cap || want.mul(limit).gt(cap)) return none;
+  const step = toD(market.sizeStep);
+
+  // ---------------------- protective MARKET child (TP / SL) ----------------------
+  if (isExit(order.type) && !exitLimitChild) {
+    const now = Date.now();
+    const schedule = protectiveSchedule({ triggeredAtMs: (current.triggeredAt ?? new Date()).getTime(), attempts: current.retryCount, lastAttemptAtMs: current.lastAttemptAt?.getTime() ?? null, nowMs: now });
+    if (!schedule.due) return none;
+
+    // PermittedExitQty: never more than the live position, a full-position exit follows the position
+    const want = order.closePosition ? legSize : Decimal.min(remaining, legSize);
+    if (want.lte(0)) {
+      await cancelOrderRow(tx, order.id, 'POSITION_CLOSED');
+      return none;
+    }
+    const part = planPartialFill(book, order.side, want);
+    const attemptNo = current.retryCount + 1;
+
+    if (part.size.lte(0) || !part.vwap) {
+      // No verified depth right now: keep the triggered intent, retry on the schedule, alert operations after 30 s
+      const data: Prisma.OrderUpdateInput = { retryCount: attemptNo, lastAttemptAt: new Date(now), nextAttemptAt: new Date(schedule.nextAttemptAtMs), version: { increment: 1 } };
+      if (schedule.pending) data.lifecycle = 'PROTECTIVE_EXIT_PENDING';
+      if (schedule.pending && !current.pendingAlertedAt) {
+        data.pendingAlertedAt = new Date(now);
+        data.pendingReason = 'PROTECTIVE_EXIT_PENDING';
+        await tx.riskEvent.create({ data: { accountId: order.accountId, type: 'PROTECTIVE_EXIT_PENDING', details: { orderId: order.id, symbol: market.symbol, residualQty: want.toFixed(), attempts: attemptNo, triggeredAt: current.triggeredAt?.toISOString() ?? null } } });
+        await recordAccountEvent(tx, order.accountId, 'PROTECTIVE_EXIT_PENDING', { orderId: order.id, residualQty: want.toFixed(), attempts: attemptNo });
+      }
+      await tx.order.update({ where: { id: order.id }, data });
+      return none;
     }
 
-    // Resting orders trade at their saved limit price as maker
-    const exec = markExecution(quote, limit, want, 'MAKER');
+    const snapshotId = await persistSnapshot(tx, market.symbol, quote);
+    const exec = executionOf(quote, { ...part, vwap: part.vwap! }, 'TAKER', { snapshotId, attemptId: `${order.id}:a${attemptNo}`, classification: 'PROTECTIVE_MARKET_SLICE' });
+    const done = part.size.gte(want) && (order.closePosition || part.size.gte(remaining) || part.size.gte(legSize));
     try {
-      const result = await settle(tx, order, market, exec, { enforce: true, afterStatus: 'FILLED', residual: null });
+      const result = await settle(tx, current, market, exec, { enforce: false, afterStatus: done ? 'FILLED' : 'PARTIALLY_FILLED', residual: null, triggeredAt: justTriggered ? current.triggeredAt : undefined });
+      await tx.order.update({ where: { id: order.id }, data: { retryCount: attemptNo, lastAttemptAt: new Date(now), nextAttemptAt: new Date(now + 500) } });
+      ctx.allocator?.claim(order.side, part.levels);
       return { filled: toD(result.fill.size) };
     } catch (err) {
       return rejectOrder(err, 'CANCELED');
     }
   }
 
-  // ------------------------ stop entry / TP / SL --------------------------
-  const trigger = toD(order.triggerPrice!);
-  let triggeredAt = order.triggeredAt;
-  if (!triggeredAt) {
-    if (!isTriggered(order.type as TriggerOrderType, order.side, trigger, q)) return none;
-    triggeredAt = new Date();
-    await tx.order.update({ where: { id: order.id }, data: { triggeredAt } });
+  // ------------------------ stop MARKET entry (ordinary Market after the trigger) ------------------------
+  if (order.type === 'STOP_MARKET') {
+    let want = remaining;
+    if (step.gt(0)) want = floorToStep(want, step);
+    if (want.lte(0)) return none;
+    const plan = planFullFill(book, order.side, want, { manualGuard: true });
+    if (!plan.ok) {
+      // Full-or-reject: the failure reason is recorded, there is no guaranteed trigger-price fill
+      return rejectOrder(ApiError.unprocessable(plan.failure === 'INVALID_MARKET_SNAPSHOT' ? 'INVALID_MARKET_SNAPSHOT' : 'PRICE_PROTECTION_EXCEEDED', 'The triggered stop could not be executed in full inside the price protection'), 'REJECTED');
+    }
+    try {
+      assertLiquidity(market.symbol, order.side, want.mul(plan.vwap));
+      const snapshotId = await persistSnapshot(tx, market.symbol, quote);
+      const result = await settle(tx, current, market, executionOf(quote, plan, 'TAKER', { snapshotId, classification: 'STOP_MARKET_TAKER' }), { enforce: true, afterStatus: 'FILLED', residual: null, triggeredAt: current.triggeredAt });
+      ctx.allocator?.claim(order.side, plan.levels);
+      return { filled: toD(result.fill.size) };
+    } catch (err) {
+      return rejectOrder(err, 'REJECTED');
+    }
   }
 
-  const want = order.reduceOnly ? (order.closePosition ? legSize : Decimal.min(remaining, legSize)) : remaining;
+  // --------- limit family: resting / marketable LIMIT, triggered STOP_LIMIT, triggered TP / SL limit child ---------
+  const limit = toD(current.limitPrice!);
+
+  // A stop limit that just fired becomes a working limit order: it needs its margin reservation now (revalidated at trigger)
+  if (justTriggered && order.type === 'STOP_LIMIT') {
+    try {
+      current = await restOrder(tx, current, market, new Set(), false, mark.mark);
+    } catch (err) {
+      return rejectOrder(err, 'REJECTED');
+    }
+  }
+
+  // A genuinely resting order must see at least one LATER coherent book update before it can fill (no fill from the acceptance snapshot)
+  const referenceAt = (current.triggeredAt ?? current.createdAt).getTime();
+  if (current.acceptedMarketable === false && rawBook.receivedAt <= referenceAt) return none;
+
+  let want = order.reduceOnly ? (order.closePosition ? legSize : Decimal.min(remaining, legSize)) : remaining;
+  if (step.gt(0)) want = floorToStep(want, step);
   if (want.lte(0)) return none;
 
-  // Continuous crossing: the saved trigger price. First fresh mark after an outage: that mark.
-  const price = triggerFillPrice(trigger, mark.mark, ctx.afterGap);
-
-  // An entry stop must also pass the liquidity guard, otherwise it stays armed
-  if (opening) {
-    const cap = liquidityLimitUsd(market.symbol, order.side);
-    if (!cap || want.mul(price).gt(cap)) return none;
+  const plan = planFullFill(book, order.side, want, { limitPrice: limit });
+  if (!plan.ok) {
+    // No full price-qualified depth: stays PENDING (zero fee, reservation kept). An invalid snapshot is simply not tradable.
+    if (plan.failure !== 'INVALID_MARKET_SNAPSHOT') await markPending(tx, current, 'LIMIT_FULL_DEPTH_UNAVAILABLE');
+    return none;
   }
 
-  const exec = markExecution(quote, price, want, 'TAKER');
   try {
-    const result = await settle(tx, order, market, exec, { enforce: true, afterStatus: 'FILLED', residual: null, triggeredAt });
+    // The 10 percent depth cap is checked again at the moment of the fill; the order keeps waiting when it fails
+    if (opening) {
+      const cap = liquidityLimitUsd(market.symbol, order.side);
+      if (!cap || want.mul(plan.vwap).gt(cap)) {
+        await markPending(tx, current, 'ENTRY_LIQUIDITY_10PCT');
+        return none;
+      }
+    }
+    // Maker only when the order was genuinely passive at acceptance and later full depth is proven; otherwise taker
+    const liquidity: LiquidityKind = current.acceptedMarketable === false ? 'MAKER' : 'TAKER';
+    const snapshotId = await persistSnapshot(tx, market.symbol, quote);
+    const classification = liquidity === 'MAKER' ? 'RESTING_FULL_DEPTH_PROVEN' : current.acceptedMarketable ? 'MARKETABLE_AT_ACCEPTANCE' : 'LIMIT_TAKER';
+    const result = await settle(tx, current, market, executionOf(quote, plan, liquidity, { snapshotId, classification }), { enforce: true, afterStatus: 'FILLED', residual: null, triggeredAt: current.triggeredAt });
+    ctx.allocator?.claim(order.side, plan.levels);
     return { filled: toD(result.fill.size) };
   } catch (err) {
-    return rejectOrder(err, 'REJECTED');
+    return rejectOrder(err, 'CANCELED');
   }
+}
+
+// ----------------------- forced close slices and backstop -----------------------
+
+export interface ForcedLegRef {
+  accountId: string;
+  symbol: string;
+  // Closing side of the position (SELL for a long, BUY for a short)
+  side: OrderSide;
+  // Original quantity of the forced close of this leg
+  originalQty: Decimal;
+  batchId: string;
+  leverage: number;
+}
+
+// The reduce-only order that carries the committed slices of one leg of a forced batch (created once, idempotent by clientOrderId).
+async function forcedOrderFor(tx: Tx, ref: ForcedLegRef, market: Market): Promise<Order> {
+  const clientOrderId = `forced:${ref.batchId}:${market.id}`;
+  const existing = await tx.order.findUnique({ where: { accountId_clientOrderId: { accountId: ref.accountId, clientOrderId } } });
+  if (existing) return existing;
+  return tx.order.create({
+    data: {
+      accountId: ref.accountId,
+      marketId: market.id,
+      clientOrderId,
+      side: ref.side,
+      type: 'MARKET',
+      status: 'PARTIALLY_FILLED',
+      lifecycle: 'FORCED_CLOSE_IN_PROGRESS',
+      size: ref.originalQty.toFixed(),
+      leverage: ref.leverage,
+      reduceOnly: true,
+      positionSide: closingLegOf(ref.side),
+      timeInForce: 'GTC',
+    },
+  });
+}
+
+// One depth attempt of a forced close (Risk-authorized, Trading-executed): takes what the fresh verified L2 book offers, up to the
+// still open quantity, with the ordinary taker fee. Returns the committed quantity (0 when no fresh verified depth exists).
+// Idempotent per (batch, leg, attempt): a restart that repeats the attempt cannot close or charge twice.
+export async function executeForcedSlice(tx: Tx, ref: ForcedLegRef & { attemptNo: number; openQty: Decimal }): Promise<{ filled: Decimal; orderId: string; attempted: boolean }> {
+  const market = await tx.market.findUniqueOrThrow({ where: { symbol: ref.symbol } });
+  const order = await forcedOrderFor(tx, ref, market);
+  const attemptId = `forced:${ref.batchId}:${market.id}:a${ref.attemptNo}`;
+  if (await tx.fill.findUnique({ where: { attemptId }, select: { id: true } })) return { filled: ZERO, orderId: order.id, attempted: true };
+
+  const book = priceFeed.getBook(ref.symbol);
+  const mark = priceFeed.getMark(ref.symbol);
+  // Without a fresh verified book this is NOT one of the three depth attempts (the caller does not count it)
+  if (!book || !mark || !priceFeed.isFresh(ref.symbol) || !validateBookIntegrity(book)) return { filled: ZERO, orderId: order.id, attempted: false };
+  const quote: LiveQuote = { book, mark: mark.mark, oracle: mark.oracle, markAt: mark.receivedAt, synthetic: false };
+
+  const part = planPartialFill(book, ref.side, ref.openQty);
+  if (part.size.lte(0) || !part.vwap) return { filled: ZERO, orderId: order.id, attempted: true };
+  const snapshotId = await persistSnapshot(tx, ref.symbol, quote);
+  const exec = executionOf(quote, { ...part, vwap: part.vwap! }, 'TAKER', { snapshotId, attemptId, classification: 'FORCED_DEPTH_SLICE' });
+  const done = part.size.gte(ref.openQty);
+  const result = await settle(tx, order, market, exec, { enforce: false, afterStatus: done && toD(order.filledSize).plus(part.size).gte(ref.originalQty) ? 'FILLED' : 'PARTIALLY_FILLED', residual: null });
+  return { filled: toD(result.fill.size), orderId: order.id, attempted: true };
+}
+
+// Settles the residual of a forced close at a VERIFIED reference price (backstop). It is labelled a reference settlement, not an
+// L2 fill: the levels hold one synthetic entry at the reference price, the fee is the ordinary taker fee on the residual notional.
+export async function executeBackstop(tx: Tx, ref: ForcedLegRef & { qty: Decimal; price: Decimal; source: 'MARK' | 'ORACLE' }): Promise<{ filled: Decimal; orderId: string }> {
+  const market = await tx.market.findUniqueOrThrow({ where: { symbol: ref.symbol } });
+  const order = await forcedOrderFor(tx, ref, market);
+  const attemptId = `forced:${ref.batchId}:${market.id}:backstop`;
+  if (await tx.fill.findUnique({ where: { attemptId }, select: { id: true } })) return { filled: ZERO, orderId: order.id };
+
+  const exec: Execution = {
+    size: ref.qty,
+    notional: ref.qty.mul(ref.price),
+    price: ref.price,
+    liquidity: 'TAKER',
+    levels: [{ price: ref.price, size: ref.qty }],
+    bookTime: null,
+    mark: ref.price,
+    synthetic: true,
+    snapshotId: null,
+    attemptId,
+    classification: `BACKSTOP_REFERENCE_${ref.source}`,
+  };
+  const result = await settle(tx, order, market, exec, { enforce: false, afterStatus: 'FILLED', residual: null });
+  return { filled: toD(result.fill.size), orderId: order.id };
 }
