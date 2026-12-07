@@ -8,7 +8,7 @@ import rateLimit from '@fastify/rate-limit';
 import websocket from '@fastify/websocket';
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
-import { corsOrigins, isProd } from './config/env';
+import { corsOrigins, isProd, trustProxySetting } from './config/env';
 import { logger } from './config/logger';
 import { errorHandler } from './middleware/error-handler';
 import { ApiError } from './utils/api-error';
@@ -35,7 +35,8 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 export async function buildApp() {
   const app = Fastify({
     loggerInstance: logger,
-    trustProxy: true, // correct client IPs behind Render / Vercel proxies
+    // Correct client IPs behind Render / Vercel proxies. Configurable (TRUST_PROXY) so a direct deployment does not trust spoofed headers.
+    trustProxy: trustProxySetting,
     bodyLimit: 1_048_576,
     // Every response carries this id (body "requestId" on errors + "x-request-id" header).
     genReqId: (req) => (typeof req.headers['x-request-id'] === 'string' && req.headers['x-request-id'].length <= 64 ? req.headers['x-request-id'] : randomUUID()),
@@ -75,6 +76,21 @@ export async function buildApp() {
     if (!SAFE_METHODS.has(req.method) && hasSessionCookie(req)) {
       const origin = req.headers.origin;
       if (origin && !corsOrigins.includes(origin)) throw ApiError.forbidden('Request origin is not allowed');
+      if (!origin) {
+        // No Origin header (B35): a browser always sends one on a cross-site write, so a missing one is unusual. The Fetch-Metadata header
+        // and the Referer are the second line of defence. In production a cookie write with NO usable proof of origin is refused.
+        const site = req.headers['sec-fetch-site'];
+        if (site === 'cross-site') throw ApiError.forbidden('Request origin is not allowed');
+        const referer = typeof req.headers.referer === 'string' ? req.headers.referer : '';
+        let refererOrigin = '';
+        try {
+          refererOrigin = referer ? new URL(referer).origin : '';
+        } catch {
+          refererOrigin = '';
+        }
+        const sameSiteProof = site === 'same-origin' || site === 'same-site' || (refererOrigin !== '' && corsOrigins.includes(refererOrigin));
+        if (isProd && !sameSiteProof) throw ApiError.forbidden('Request origin could not be verified');
+      }
       const type = req.headers['content-type'] ?? '';
       if (!type.startsWith('application/json')) throw new ApiError(415, 'UNSUPPORTED_MEDIA_TYPE', 'Send requests as application/json');
     }

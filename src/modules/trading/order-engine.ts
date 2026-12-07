@@ -5,6 +5,7 @@ import { ApiError } from '../../utils/api-error';
 import { sha256 } from '../../utils/crypto';
 import { Decimal, toD, ZERO } from '../../utils/decimal';
 import { postLedgerEntry } from '../ledger/ledger.service';
+import { staleBookMs, staleMarkMs } from '../../config/env';
 import { priceFeed } from '../markets/price-feed';
 import { getSetting } from '../settings/settings.service';
 import { resolveMark } from './account-snapshot';
@@ -762,6 +763,21 @@ export function liveQuote(symbol: string, force: boolean, override?: PriceInput,
   return { book: book!, mark: mark!.mark, oracle: mark!.oracle, markAt: mark!.receivedAt, synthetic: false };
 }
 
+// B01: the quote of a decision is taken AFTER the account lock, but the fill is committed a little later. Right before the fill is
+// written the quote must still be inside the freshness limits at that moment (book incl. its delivery delay <= 2 s, mark <= 5 s), and the
+// feed itself must still be healthy. Commit time is never treated as decision time.
+export function quoteStillValid(symbol: string, quote: LiveQuote, now = Date.now()): boolean {
+  const bookAge = now - quote.book.receivedAt + (quote.book.sourceLagMs ?? 0);
+  const depthAge = now - (quote.book.l2ReceivedAt ?? quote.book.receivedAt) + (quote.book.l2SourceLagMs ?? quote.book.sourceLagMs ?? 0);
+  return bookAge <= staleBookMs && depthAge <= staleBookMs && now - quote.markAt <= staleMarkMs && priceFeed.isFresh(symbol, now);
+}
+
+function revalidateAtCommit(symbol: string, quote: LiveQuote) {
+  if (!quoteStillValid(symbol, quote)) {
+    reject('MARKET_FEED_STALE', 'Price became outdated while the order was being processed, nothing was executed', { feedStatus: priceFeed.feedStatus(symbol) });
+  }
+}
+
 // Stores the snapshot behind a decision once (unique checksum) and returns its id (Trading V5.2 section 15 market_snapshots).
 export async function persistSnapshot(tx: Tx, symbol: string, quote: LiveQuote): Promise<string> {
   const top = (levels: BookLevel[]) => levels.slice(0, 50).map((l) => [l.price.toFixed(), l.size.toFixed()]);
@@ -1184,6 +1200,7 @@ export async function submitOrder(tx: Tx, params: OrderParams): Promise<OrderRes
   const settleOpts = { enforce: !force, ignoreOrderIds: ignore };
 
   if (planned) {
+    if (!force) revalidateAtCommit(mkt.symbol, quote);
     const partial = type === 'MARKET' && force && planned.size.lt(size);
     const result = await settle(tx, order, mkt, planned, { ...settleOpts, afterStatus: partial ? 'PARTIALLY_FILLED' : 'FILLED', residual: null });
     fills.push(result.fill);
@@ -1423,6 +1440,8 @@ export async function processWorkingOrder(tx: Tx, orderId: string, ctx: WorkingC
     const snapshotId = await persistSnapshot(tx, market.symbol, quote);
     const exec = executionOf(quote, { ...part, vwap: part.vwap! }, 'TAKER', { snapshotId, attemptId: `${order.id}:a${attemptNo}`, classification: 'PROTECTIVE_MARKET_SLICE' });
     const done = part.size.gte(want) && (order.closePosition || part.size.gte(remaining) || part.size.gte(legSize));
+    // Stale at commit: no fill, the retry schedule continues with the next fresh book
+    if (!quoteStillValid(market.symbol, quote)) return none;
     try {
       const result = await settle(tx, current, market, exec, { enforce: false, afterStatus: done ? 'FILLED' : 'PARTIALLY_FILLED', residual: null, triggeredAt: justTriggered ? current.triggeredAt : undefined });
       await tx.order.update({ where: { id: order.id }, data: { retryCount: attemptNo, lastAttemptAt: new Date(now), nextAttemptAt: new Date(now + 500) } });
@@ -1445,6 +1464,7 @@ export async function processWorkingOrder(tx: Tx, orderId: string, ctx: WorkingC
     }
     try {
       assertLiquidity(market.symbol, order.side, want.mul(plan.vwap));
+      if (!quoteStillValid(market.symbol, quote)) return none;
       const snapshotId = await persistSnapshot(tx, market.symbol, quote);
       const result = await settle(tx, current, market, executionOf(quote, plan, 'TAKER', { snapshotId, classification: 'STOP_MARKET_TAKER' }), { enforce: true, afterStatus: 'FILLED', residual: null, triggeredAt: current.triggeredAt });
       ctx.allocator?.claim(order.side, plan.levels);
@@ -1492,6 +1512,7 @@ export async function processWorkingOrder(tx: Tx, orderId: string, ctx: WorkingC
     }
     // Maker only when the order was genuinely passive at acceptance and later full depth is proven; otherwise taker
     const liquidity: LiquidityKind = current.acceptedMarketable === false ? 'MAKER' : 'TAKER';
+    if (!quoteStillValid(market.symbol, quote)) return none;
     const snapshotId = await persistSnapshot(tx, market.symbol, quote);
     const classification = liquidity === 'MAKER' ? 'RESTING_FULL_DEPTH_PROVEN' : current.acceptedMarketable ? 'MARKETABLE_AT_ACCEPTANCE' : 'LIMIT_TAKER';
     const result = await settle(tx, current, market, executionOf(quote, plan, liquidity, { snapshotId, classification }), { enforce: true, afterStatus: 'FILLED', residual: null, triggeredAt: current.triggeredAt });

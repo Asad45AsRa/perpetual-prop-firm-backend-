@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { ApiError } from '../../utils/api-error';
 import { parse } from '../../utils/validate';
 import { getMarketOrThrow, listMarkets, presentMarket } from './market.service';
-import { priceFeed } from './price-feed';
+import { displayPriceOf, priceFeed } from './price-feed';
 
 const depthQuery = z.object({ depth: z.coerce.number().int().min(1).max(20).default(10) });
 
@@ -31,7 +31,10 @@ export async function marketRoutes(app: FastifyInstance) {
     if (!tick) throw ApiError.unprocessable('NO_PRICE', 'No price available yet');
     return {
       symbol: tick.symbol,
-      price: tick.mid.toString(),
+      price: displayPriceOf(tick).toString(),
+      mid: tick.mid.toString(),
+      last: tick.last?.toString() ?? null,
+      lastAt: tick.lastAt,
       bid: tick.bid?.toString() ?? null,
       ask: tick.ask?.toString() ?? null,
       mark: tick.mark?.toString() ?? null,

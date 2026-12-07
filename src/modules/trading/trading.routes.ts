@@ -13,11 +13,20 @@ const positive = decimalString.refine((v) => new Decimal(v).gt(0), 'must be grea
 
 // One TP / SL leg that is sent together with an entry order (V5.2). MARKET child: partial L2 slices with retries.
 // LIMIT child: all-or-none at "limit" or better (minimum SELL for a long, maximum BUY for a short) or pending.
-const bracketLeg = z.object({
-  type: z.enum(['MARKET', 'LIMIT']).default('MARKET'),
-  trigger: positive,
-  limit: positive.optional(),
-});
+// B13: the execution type is never lost silently. A leg that sends a limit price without a type is a LIMIT leg (it used to fall back to
+// MARKET and drop the price), a MARKET leg with a limit price and a LIMIT leg without one are rejected.
+const bracketLeg = z
+  .object({
+    type: z.enum(['MARKET', 'LIMIT']).optional(),
+    trigger: positive,
+    limit: positive.optional(),
+  })
+  .superRefine((leg, ctx) => {
+    const type = leg.type ?? (leg.limit ? 'LIMIT' : 'MARKET');
+    if (type === 'MARKET' && leg.limit) ctx.addIssue({ code: 'custom', path: ['limit'], message: 'A market take-profit / stop-loss has no limit price' });
+    if (type === 'LIMIT' && !leg.limit) ctx.addIssue({ code: 'custom', path: ['limit'], message: 'A limit take-profit / stop-loss needs a limit price' });
+  })
+  .transform((leg) => ({ ...leg, type: (leg.type ?? (leg.limit ? 'LIMIT' : 'MARKET')) as 'MARKET' | 'LIMIT' }));
 const bracketSchema = z.object({ takeProfit: bracketLeg.optional(), stopLoss: bracketLeg.optional() });
 
 const orderSchema = z.object({

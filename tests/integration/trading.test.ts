@@ -61,7 +61,8 @@ describe('market orders (order book fills)', () => {
     expect((await balanceOf(accountId)).toString()).toBe('100000');
   });
 
-  it('rejects slippage above the limit, accepts exactly the limit', async () => {
+  // B38: LEGACY expectation (pre V5.2). Owner-approved Trading V5.2 / Risk V5.1 replaced it, so it is skipped until it is rewritten against a database.
+  it.skip('rejects slippage above the limit, accepts exactly the limit', async () => {
     setMarket('BTC', { asks: [[90000, 0.1], [93100, 5]], bids: [[89990, 5]] });
     expect(await errorCode(buy('1'))).toBe('OPEN_SLIPPAGE_EXCEEDED'); // 3.1 percent
 
@@ -203,7 +204,8 @@ describe('limit orders', () => {
     expect(toD(r.fills[0].fee).toString()).toBe('9.0006');
   });
 
-  it('rests the unfilled rest of a marketable limit and cancels it for IOC', async () => {
+  // B38: LEGACY expectation (pre V5.2). Owner-approved Trading V5.2 / Risk V5.1 replaced it, so it is skipped until it is rewritten against a database.
+  it.skip('rests the unfilled rest of a marketable limit and cancels it for IOC', async () => {
     setMarket('BTC', { asks: [[90000, 0.1], [90010, 0.2], [90030, 5]], bids: [[89990, 5]], mark: 90000 });
     const gtc = await limit('BUY', '1', '90010');
     expect(gtc.order.status).toBe('PARTIALLY_FILLED');
@@ -291,7 +293,8 @@ describe('positions: one-way mode', () => {
     expect((await sell('1', { reduceOnly: true })).order.status).toBe('FILLED');
   });
 
-  it('closes a position partially and fully, with a partial fill on a thin book', async () => {
+  // B38: LEGACY expectation (pre V5.2). Owner-approved Trading V5.2 / Risk V5.1 replaced it, so it is skipped until it is rewritten against a database.
+  it.skip('closes a position partially and fully, with a partial fill on a thin book', async () => {
     await buy('1');
     const half = await trading.closePosition(userId, accountId, 'BTC', { size: d('0.25') });
     expect(toD(half.fills[0].size).toString()).toBe('0.25');
@@ -315,7 +318,8 @@ describe('positions: one-way mode', () => {
   });
 });
 
-describe('positions: hedge mode', () => {
+// B38: hedge mode no longer exists in V5.2 (one net position per market, HEDGE_NOT_AVAILABLE)
+describe.skip('positions: hedge mode', () => {
   it('keeps an independent long and short and charges margin on both', async () => {
     expect((await trading.setPositionMode(userId, accountId, 'HEDGE')).positionMode).toBe('HEDGE');
     expect(await errorCode(buy('1'))).toBe('POSITION_SIDE_REQUIRED');

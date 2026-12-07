@@ -43,6 +43,22 @@ export interface HlL2Book {
   levels: [HlLevel[], HlLevel[]];
 }
 
+// One side of the best bid / offer as sent by the WebSocket "bbo" channel (null when that side is empty).
+export interface HlBboLevel {
+  px: string;
+  sz: string;
+  n: number;
+}
+
+// The "bbo" channel pushes the top of the book on every block in which it changed, which is faster than the "l2Book" snapshots.
+export interface HlBbo {
+  coin: string;
+  // Exchange timestamp in milliseconds
+  time: number;
+  // bbo[0] = best bid, bbo[1] = best ask
+  bbo: [HlBboLevel | null, HlBboLevel | null];
+}
+
 export interface HlFundingEntry {
   coin: string;
   fundingRate: string;
@@ -148,8 +164,12 @@ export async function fetchPerpMeta(): Promise<HlAsset[]> {
 
 // Metadata plus the live context (mark, oracle, funding) of every contract in one request.
 // Returns the contract list and a map of contexts keyed by coin name.
-export async function fetchMetaAndAssetCtxs(): Promise<{ assets: HlAsset[]; ctxs: Map<string, HlAssetCtx> }> {
+// requestedAt = local time at which the request was SENT. The data is never older than that moment minus network time, so callers
+// that age the data from requestedAt (not from the response time) can never treat slow REST data as fresher than it is.
+export async function fetchMetaAndAssetCtxs(): Promise<{ assets: HlAsset[]; ctxs: Map<string, HlAssetCtx>; requestedAt: number; respondedAt: number }> {
+  const requestedAt = Date.now();
   const json = await info<[{ universe?: HlAsset[] }, HlAssetCtx[]]>({ type: 'metaAndAssetCtxs' });
+  const respondedAt = Date.now();
   const universe = json?.[0]?.universe;
   const ctxList = json?.[1];
   if (!Array.isArray(universe) || !Array.isArray(ctxList)) {
@@ -159,7 +179,7 @@ export async function fetchMetaAndAssetCtxs(): Promise<{ assets: HlAsset[]; ctxs
   universe.forEach((asset, i) => {
     if (ctxList[i]) ctxs.set(asset.name, ctxList[i]);
   });
-  return { assets: universe, ctxs };
+  return { assets: universe, ctxs, requestedAt, respondedAt };
 }
 
 // Snapshot of mid prices for every symbol.

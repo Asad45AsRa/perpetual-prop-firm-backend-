@@ -5,7 +5,7 @@ import { logger } from '../../config/logger';
 import { ApiError } from '../../utils/api-error';
 import { fetchPerpMeta } from './hyperliquid.client';
 import { CATALOG_TIER_VERSION, LEGACY_TIER_VERSION, MARKET_CATALOG, UNREVIEWED_DEFAULT } from './market.catalog';
-import { priceFeed, type TrackedMarket } from './price-feed';
+import { displayPriceOf, priceFeed, type TrackedMarket } from './price-feed';
 
 // Reads Hyperliquid metadata and saves the supported symbols in our DB (market registry).
 // Only symbols listed in LAUNCH_SYMBOLS (BTC, ETH at first) are stored.
@@ -130,7 +130,7 @@ export function presentMarket(m: MarketRow) {
     isHalted: m.isHalted,
     isCloseOnly: m.isCloseOnly,
     fundingSupported: m.fundingSupported,
-    price: tick?.mid.toString() ?? null,
+    price: tick ? displayPriceOf(tick).toString() : null,
     bid: tick?.bid?.toString() ?? null,
     ask: tick?.ask?.toString() ?? null,
     mark: tick?.mark?.toString() ?? null,

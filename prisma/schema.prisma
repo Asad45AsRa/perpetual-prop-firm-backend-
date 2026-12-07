@@ -393,7 +393,8 @@ model TradingAccount {
   purchaseId       String?       @unique @db.Uuid
   purchase         Purchase?     @relation(fields: [purchaseId], references: [id])
   // Funded accounts point back to the challenge account that created them
-  sourceAccountId  String?       @db.Uuid
+  // B25 / B29: one evaluation account can create at most ONE funded account (enforced by the database, not only by the application)
+  sourceAccountId  String?       @unique @db.Uuid
   stage            AccountStage  @default(CHALLENGE)
   status           AccountStatus @default(ACTIVE)
   startingBalance  Decimal       @db.Decimal(20, 8)
@@ -822,6 +823,15 @@ model FundingRate {
 
 // One funding charge or credit per open position and UTC hour (replay safe through the unique key).
 // Created at the hour boundary with amount = null (rate pending) and completed once the rate is known.
+// One row per UTC hour whose funding boundary was captured (also hours without any open position), so a MISSED hour can be detected and
+// replayed after an outage (B09). mode LIVE = captured at the boundary from the live feed, RECONSTRUCTED = rebuilt later from the fill history.
+model FundingBoundary {
+  hourStart  DateTime @id
+  capturedAt DateTime @default(now())
+  mode       String   @default("LIVE")
+  positions  Int      @default(0)
+}
+
 model FundingPayment {
   id          String         @id @default(uuid()) @db.Uuid
   accountId   String         @db.Uuid

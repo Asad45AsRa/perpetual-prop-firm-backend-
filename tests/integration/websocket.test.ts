@@ -102,7 +102,7 @@ describe('/ws/market', () => {
   it('tells clients when a symbol becomes stale', async () => {
     const { ws, messages } = await open();
     await wait(1300); // first freshness check
-    feed('WSETH', 3000, 3500); // 3.5 s old: still fresh, goes stale in about 1.5 s
+    feed('WSETH', 3000, 1500); // 1.5 s old: still fresh (limit 2 s), goes stale in about 0.5 s
     await wait(2800);
     const events = messages.filter((m) => m.type === 'feed' && m.symbol === 'WSETH');
     expect(events.some((e) => e.fresh === false && e.bookFresh === false)).toBe(true);

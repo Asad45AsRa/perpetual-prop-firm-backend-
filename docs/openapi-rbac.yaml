@@ -4,7 +4,7 @@
 openapi: 3.0.3
 info:
   title: Perpetual Prop Firm API - Auth, RBAC, Markets & Trading
-  version: 2.6.0
+  version: 2.7.0
   description: |
     **Scope now: authentication, RBAC, Hyperliquid market data, the trading engine and admin market management.**
     Payments, payouts, affiliate and the other admin feature endpoints are still left out of this file (kept commented
@@ -37,6 +37,32 @@ info:
     - **Abuse scan (every 5 minutes):** cross-account hedging, copy trading (3+ accounts opening the same trade within 5 s, 3+ times in 24 h) and latency abuse (average hold
       under 30 s with a win rate above 80 percent, 20+ closed trades in 7 days) create **flags for staff review** (`/admin/risk/abuse-flags`). A flag never locks an account
       by itself: staff confirm or dismiss it, and act with the audited manual lock.
+
+    ### What is new in 2.7.0 (QA handover B01-B40, pricing latency, engine hardening)
+    - **Supersedes the older notes below.** Where a section of 2.1.0 to 2.6.0 mentions fills at the Mark price, disabled funding, 3 percent slippage,
+      partial ordinary fills, IOC / hedge mode or a forced close at a stale price, that text is HISTORICAL. The current rules are Trading V5.2 / Risk V5.1 /
+      Calculation V5.1: L2 VWAP fills, all-or-none ordinary orders, 0.5 percent per-level manual guard, hourly funding ON, verified-reference backstop.
+    - **Price feed latency (B01):** the backend also subscribes to the Hyperliquid `bbo` channel (top of book on every block) and patches the best bid / ask into the
+      stored L2 snapshot, so the quote is as fresh as the exchange. `WS_PUSH_INTERVAL_MS` default is now 100 ms. Freshness is judged on the SOURCE time:
+      a message is aged by its receive age PLUS the extra delivery delay compared with the fastest recent delivery of the same stream, a timestamp that jumps into the
+      future is rejected, a REST fallback mark is aged from the moment the request was SENT. Book (top and L2 depth separately) <= 2 s, Mark / Oracle <= 5 s.
+      A stalled symbol stream is re-subscribed automatically. The fill is revalidated against these limits again right before it is committed.
+    - **Price messages and routes carry more fields:** `mid` (book mid), `last` / `lastAt` (newest public trade, what the Hyperliquid chart shows). The field `price`
+      is the book mid by default; `PRICE_DISPLAY_SOURCE=last|mark` makes `price` carry the last trade or the mark instead (display only, the engine always uses the real book).
+    - **Liquidity depth (B02):** the 30 s median depth uses levels inside `mark x 0.99 .. mark x 1.01` on BOTH bounds and needs a fresh verified mark (no mid fallback).
+    - **Risk status (B05):** `profitTarget.progressPct` and `remaining` are OFFICIAL (eligible CLOSED net only). `projectedProgressPct` and `projectedRemaining` are
+      informational (closed net + floating PnL - estimated exit fees) and never decide a pass.
+    - **Midnight (B06):** funding is assigned to the day by its economic hour, the closing-hour payment (hourStart == boundary) is settled before the old day is judged
+      and before the new day-start balance is stored.
+    - **Funding recovery (B09 / B10):** every UTC hour boundary is recorded; a missed hour is replayed after an outage with quantities rebuilt from the fill history.
+      An oracle price is never taken from "now" for a past hour: such rows stay `FUNDING_AWAITING_REFERENCE` (nothing guessed, nothing charged) until an authoritative reference exists.
+    - **Forced close (B07):** `completedAt` is the time after the last closing fill and ledger entry, never earlier than the newest fill of the batch.
+    - **Order preview (B08 / B18):** for a breached / locked / unverified account `maxNotionalUsd` is `0.00` with `binding.code = ACCOUNT_NOT_ACTIVE`; the value that ignores the
+      account state is `theoreticalMaxNotionalUsd`. A reduce-only order reports `NO_POSITION` or `REDUCE_ONLY_EXCESS` (never a liquidity message).
+    - **Bracket legs (B13):** a TP / SL leg with `limit` and no `type` is a `LIMIT` leg; `MARKET` with a `limit`, or `LIMIT` without one, is rejected (422 validation error).
+    - **Funded account (B25):** one evaluation account can create at most one funded account (unique `sourceAccountId` in the database).
+    - **Operations (B31 / B32 / B35):** ledger reconciliation reads one consistent snapshot; background jobs hold a PostgreSQL advisory lock (safe on several instances);
+      start-up recovery finishes before the API accepts requests; `TRUST_PROXY` is configurable; a cookie-session write without an Origin header needs Fetch-Metadata or Referer proof in production.
 
     ### What is new in 2.4.0 (risk engine, challenge evaluation, account safety; Terminal Implementation Specification v1.0, 23 Nov 2026)
     - **New `GET /trading/accounts/{accountId}/risk`:** equity, daily and static floors with the room above each, the profit target progress (net of exit fees),
@@ -161,11 +187,11 @@ info:
     `ORDER_RATE_LIMIT` is returned with HTTP **429** (more than 5 exposure-increasing orders per second or 120 per minute for one account).
 
     ## Market data WebSocket
-    `ws://host/ws/market` (no cookie needed, public data). Updates are coalesced per symbol (`WS_PUSH_INTERVAL_MS`, default 250 ms).
+    `ws://host/ws/market` (no cookie needed, public data). Updates are coalesced per symbol (`WS_PUSH_INTERVAL_MS`, default 100 ms).
     Channels: `price` (default, every symbol), `book`, `trades`, `candles`.
     - Server to client:
       - `hello` `{symbols, intervalMs, channels, candleIntervals}`
-      - `price` `{symbol, price, bid, ask, mark, oracle, fundingRate, bookFresh, markFresh, fresh, ts, prevDayPx, change24h, change24hPct,
+      - `price` `{symbol, price, mid, last, lastAt, bid, ask, mark, oracle, fundingRate, bookFresh, markFresh, fresh, ts, prevDayPx, change24h, change24hPct,
         volume24hUsd, openInterest, openInterestUsd, premium, nextFundingAt, feedStatus, divergencePct}`
       - `book` `{symbol, bids, asks, seq, ts, depth, group}` (full snapshot, only if subscribed; rows are `[price, size]`)
       - `trades` `{symbol, snapshot, trades:[{price, size, side, time, tid}]}` newest first. `snapshot: true` is the recent history
@@ -594,7 +620,10 @@ components:
       type: object
       properties:
         symbol: { type: string }
-        price: { type: string }
+        price: { type: string, description: 'Book mid by default. PRICE_DISPLAY_SOURCE=last|mark makes it the last trade or the mark (display only).' }
+        mid: { type: string, description: 'Mid of the best bid and ask (always the book mid).' }
+        last: { type: string, nullable: true, description: 'Price of the newest public trade (what the Hyperliquid chart shows).' }
+        lastAt: { type: integer, nullable: true, description: 'Exchange time of that trade, Unix ms.' }
         bid: { type: string, nullable: true }
         ask: { type: string, nullable: true }
         mark: { type: string, nullable: true }
@@ -944,7 +973,8 @@ components:
         riskRoomAfterFee: { type: string, description: 'Equity above the effective floor after the fee of this order (0 or less = WOULD_BREACH).' }
         grossExposure: { type: string }
         grossExposureLimit: { type: string }
-        maxNotionalUsd: { type: string, nullable: true, description: Largest valid notional of a new entry right now. }
+        maxNotionalUsd: { type: string, nullable: true, description: 'Largest valid notional of a new entry right now (ACTIONABLE). 0.00 for a breached / locked / unverified account.' }
+        theoreticalMaxNotionalUsd: { type: string, nullable: true, description: 'The same limit ignoring the account state (never use it to size an order).' }
         binding:
           type: object
           nullable: true
@@ -1030,7 +1060,9 @@ components:
             profit: { type: string, description: Equity minus startingBalance. }
             estimatedExitFees: { type: string, description: Taker fees to close every position at the current marks. }
             netProjected: { type: string, description: 'Starting balance + projected ELIGIBLE net (closed net + floating PnL - estimated exit fees).' }
-            progressPct: { type: string, description: '0 to 100, based on the projected eligible net.' }
+            progressPct: { type: string, description: '0 to 100. OFFICIAL progress: eligible CLOSED net / target (floating PnL and positive funding never count).' }
+            projectedProgressPct: { type: string, description: 'Informational: (closed net + floating PnL - estimated exit fees) / target. Never decides a pass.' }
+            projectedRemaining: { type: string }
             eligibleClosedNet: { type: string, description: 'Closed realized PnL - booked trade fees + min(0, net booked funding). The only figure that passes an evaluation.' }
             closedRealizedPnl: { type: string }
             bookedTradeFees: { type: string }

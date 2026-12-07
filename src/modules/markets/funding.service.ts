@@ -34,48 +34,170 @@ const PENDING_ALERT_MS = 3 * HOUR_MS;
 
 export const hourStartOf = (ms: number): Date => new Date(Math.floor(ms / HOUR_MS) * HOUR_MS);
 
-// Step 1: snapshot of the positions that are open at the boundary.
-export async function captureFundingBoundary(hourStart: Date): Promise<number> {
-  const positions = await prisma.position.findMany({
-    where: { size: { gt: 0 }, market: { fundingSupported: true } },
+// A capture that runs within this delay of the boundary may use the live positions and the live oracle price (they are the boundary
+// values). A later capture (cron delay, restart, outage) must NOT: the quantity is rebuilt from the fill history and the oracle price is never
+// taken from "now" (B09 / B10).
+const LIVE_CAPTURE_MAX_DELAY_MS = 3_000;
+// How many missed hours one recovery run replays
+const MAX_REPLAY_HOURS = 72;
+
+interface BoundaryRow {
+  accountId: string;
+  positionId: string;
+  marketId: string;
+  side: 'LONG' | 'SHORT';
+  size: Decimal;
+  epoch: number;
+  symbol: string;
+  hlKey: string;
+}
+
+// Position quantities at a PAST boundary, rebuilt from the append-only fill history (no guessing).
+// A position that was not touched after the boundary still has its boundary quantity. A position that changed (closed, reduced, reopened)
+// is rebuilt: opening fills add, closing fills subtract. A fill without a position side makes the rebuild impossible, the row is skipped
+// and counted (it stays visible as a missed funding row instead of being booked with a guessed quantity).
+async function reconstructBoundaryRows(hourStart: Date): Promise<{ rows: BoundaryRow[]; unresolved: number }> {
+  const candidates = await prisma.position.findMany({
+    where: { market: { fundingSupported: true }, OR: [{ size: { gt: 0 } }, { updatedAt: { gt: hourStart } }] },
     include: { market: { select: { symbol: true, hlKey: true } } },
   });
-  if (positions.length === 0) return 0;
-
-  // Oracle price: the live feed, or one REST call when the feed has no fresh value
-  const oracleBySymbol = new Map<string, Decimal>();
-  const missing = positions.filter((p) => !priceFeed.isMarkFresh(p.market.symbol));
-  for (const p of positions) {
-    const live = priceFeed.isMarkFresh(p.market.symbol) ? priceFeed.getMark(p.market.symbol) : undefined;
-    if (live) oracleBySymbol.set(p.market.symbol, live.oracle);
-  }
-  if (missing.length > 0) {
-    try {
-      const { ctxs } = await fetchMetaAndAssetCtxs();
-      for (const p of missing) {
-        const ctx = ctxs.get(p.market.hlKey);
-        if (ctx) oracleBySymbol.set(p.market.symbol, new Decimal(ctx.oraclePx));
-      }
-    } catch (err) {
-      logger.warn({ err }, 'Could not load oracle prices for funding, rows stay without oracle');
+  const rows: BoundaryRow[] = [];
+  let unresolved = 0;
+  for (const p of candidates) {
+    const base = { accountId: p.accountId, positionId: p.id, marketId: p.marketId, side: p.side, epoch: p.epoch, symbol: p.market.symbol, hlKey: p.market.hlKey };
+    if (p.updatedAt.getTime() <= hourStart.getTime()) {
+      if (toD(p.size).gt(0)) rows.push({ ...base, size: toD(p.size) });
+      continue;
     }
+    const fills = await prisma.fill.findMany({
+      where: { accountId: p.accountId, marketId: p.marketId, createdAt: { lte: hourStart } },
+      select: { side: true, size: true, positionSide: true },
+      orderBy: { createdAt: 'asc' },
+    });
+    if (fills.some((f: { positionSide: string | null }) => f.positionSide == null)) {
+      unresolved++;
+      continue;
+    }
+    let qty = new Decimal(0);
+    for (const f of fills as Array<{ side: string; size: unknown; positionSide: string | null }>) {
+      if (f.positionSide !== p.side) continue;
+      const opening = (p.side === 'LONG' && f.side === 'BUY') || (p.side === 'SHORT' && f.side === 'SELL');
+      qty = opening ? qty.plus(toD(f.size as never)) : qty.minus(toD(f.size as never));
+    }
+    if (qty.gt(0)) rows.push({ ...base, size: qty });
+  }
+  return { rows, unresolved };
+}
+
+// Step 1: snapshot of the positions that are open at the boundary.
+// LIVE (the call is made right at the boundary): the live positions and the live oracle price are the boundary values.
+// RECONSTRUCTED (late call after a restart / outage): quantities come from the fill history and NO oracle price is guessed, the rows
+// stay FUNDING_AWAITING_REFERENCE until an authoritative boundary reference exists. Every captured hour is recorded in FundingBoundary
+// (also hours without positions) so a missed hour can be found and replayed (replayMissedFundingBoundaries).
+export async function captureFundingBoundary(hourStart: Date, nowMs = Date.now()): Promise<number> {
+  if (hourStart.getTime() > nowMs) return 0;
+  const delayMs = nowMs - hourStart.getTime();
+  const live = delayMs <= LIVE_CAPTURE_MAX_DELAY_MS;
+
+  let rows: BoundaryRow[];
+  let unresolved = 0;
+  const oracleBySymbol = new Map<string, Decimal>();
+
+  if (live) {
+    const positions = await prisma.position.findMany({
+      where: { size: { gt: 0 }, market: { fundingSupported: true } },
+      include: { market: { select: { symbol: true, hlKey: true } } },
+    });
+    rows = positions.map((p) => ({ accountId: p.accountId, positionId: p.id, marketId: p.marketId, side: p.side, size: toD(p.size), epoch: p.epoch, symbol: p.market.symbol, hlKey: p.market.hlKey }));
+
+    // Oracle price: the live feed, or one REST call when the feed has no fresh value. A REST value counts only when the request was SENT
+    // inside the live window, otherwise it is not a boundary value.
+    const missing = rows.filter((p) => !priceFeed.isMarkFresh(p.symbol));
+    for (const p of rows) {
+      const mark = priceFeed.isMarkFresh(p.symbol) ? priceFeed.getMark(p.symbol) : undefined;
+      if (mark) oracleBySymbol.set(p.symbol, mark.oracle);
+    }
+    if (missing.length > 0) {
+      try {
+        const { ctxs, requestedAt } = await fetchMetaAndAssetCtxs();
+        if (requestedAt - hourStart.getTime() <= LIVE_CAPTURE_MAX_DELAY_MS * 2) {
+          for (const p of missing) {
+            const ctx = ctxs.get(p.hlKey);
+            if (ctx) oracleBySymbol.set(p.symbol, new Decimal(ctx.oraclePx));
+          }
+        } else {
+          logger.error({ hourStart: hourStart.toISOString() }, 'Funding oracle REST fallback was too late to be a boundary value, rows stay without oracle');
+        }
+      } catch (err) {
+        logger.warn({ err }, 'Could not load oracle prices for funding, rows stay without oracle');
+      }
+    }
+  } else {
+    const rebuilt = await reconstructBoundaryRows(hourStart);
+    rows = rebuilt.rows;
+    unresolved = rebuilt.unresolved;
+    logger.warn({ hourStart: hourStart.toISOString(), delayMs, rows: rows.length, unresolved }, 'Funding boundary captured late: quantities rebuilt from fills, oracle price NOT guessed');
   }
 
-  const result = await prisma.fundingPayment.createMany({
-    data: positions.map((p) => ({
-      accountId: p.accountId,
-      positionId: p.id,
-      marketId: p.marketId,
-      hourStart,
-      side: p.side,
-      size: p.size,
-      epoch: p.epoch,
-      oraclePrice: oracleBySymbol.get(p.market.symbol)?.toFixed() ?? null,
-    })),
-    skipDuplicates: true,
+  let created = 0;
+  if (rows.length > 0) {
+    const result = await prisma.fundingPayment.createMany({
+      data: rows.map((p) => ({
+        accountId: p.accountId,
+        positionId: p.positionId,
+        marketId: p.marketId,
+        hourStart,
+        side: p.side,
+        size: p.size.toFixed(),
+        epoch: p.epoch,
+        oraclePrice: oracleBySymbol.get(p.symbol)?.toFixed() ?? null,
+      })),
+      skipDuplicates: true,
+    });
+    created = result.count;
+  }
+  // The hour is only recorded as captured when every position could be resolved: an unresolved hour is retried by the next replay
+  if (unresolved === 0) {
+    await prisma.fundingBoundary.createMany({ data: [{ hourStart, mode: live ? 'LIVE' : 'RECONSTRUCTED', positions: rows.length }], skipDuplicates: true });
+  } else {
+    logger.error({ hourStart: hourStart.toISOString(), unresolved }, 'FUNDING BOUNDARY INCOMPLETE: positions without a position side on their fills cannot be rebuilt');
+  }
+  logger.info({ hourStart: hourStart.toISOString(), created, mode: live ? 'LIVE' : 'RECONSTRUCTED' }, 'Funding boundary captured');
+  return created;
+}
+
+// Finds every UTC hour boundary that was never captured (server down, deploy over the boundary, failed job) and captures it from the
+// fill history, oldest first. Safe to run any time and on several instances: payments are unique per position and hour.
+export async function replayMissedFundingBoundaries(nowMs = Date.now()): Promise<number> {
+  const currentHour = hourStartOf(nowMs).getTime();
+  const lastBoundary = await prisma.fundingBoundary.findFirst({ orderBy: { hourStart: 'desc' }, select: { hourStart: true } });
+  let startMs: number;
+  if (lastBoundary) {
+    startMs = lastBoundary.hourStart.getTime() + HOUR_MS;
+  } else {
+    // First run after this feature was added: continue after the newest payment that already exists, never replay all history
+    const lastPayment = await prisma.fundingPayment.findFirst({ orderBy: { hourStart: 'desc' }, select: { hourStart: true } });
+    startMs = lastPayment ? lastPayment.hourStart.getTime() + HOUR_MS : currentHour;
+  }
+  startMs = Math.max(startMs, currentHour - MAX_REPLAY_HOURS * HOUR_MS);
+
+  let replayed = 0;
+  for (let h = startMs; h <= currentHour; h += HOUR_MS) {
+    await captureFundingBoundary(new Date(h), nowMs);
+    replayed++;
+  }
+  if (replayed > 0) logger.info({ replayed }, 'Missed funding boundaries replayed');
+  return replayed;
+}
+
+// Funding rows that still wait for an authoritative rate or oracle price (for admin screens and alerts). Nothing is guessed for them.
+export async function fundingAwaitingReference(limit = 100) {
+  return prisma.fundingPayment.findMany({
+    where: { appliedAt: null, OR: [{ rate: null }, { oraclePrice: null }] },
+    orderBy: { hourStart: 'asc' },
+    take: limit,
+    select: { id: true, accountId: true, marketId: true, hourStart: true, rate: true, oraclePrice: true },
   });
-  logger.info({ hourStart: hourStart.toISOString(), created: result.count }, 'Funding boundary captured');
-  return result.count;
 }
 
 // Stores the official rate of one market and hour when it is known. Returns it (or null).

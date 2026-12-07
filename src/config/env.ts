@@ -40,6 +40,10 @@ const schema = z.object({
   // Anyone could sign in as anyone with it, so it is ignored in production (see fixedLoginCode below).
   FIXED_LOGIN_CODE: z.string().regex(/^\d{6}$/, 'FIXED_LOGIN_CODE must be 6 digits').optional(),
 
+  // B35: which proxies may set the client IP (X-Forwarded-For). "true" trusts every hop (only safe when the API is reachable ONLY through
+  // the platform proxy, e.g. Render). A number = that many proxy hops, a comma separated list = those proxy addresses / CIDRs, "false" = none.
+  TRUST_PROXY: z.string().default('true'),
+
   FRONTEND_URL: z.string().url(),
   CORS_ORIGINS: z.string().default('http://localhost:3000'),
 
@@ -67,8 +71,22 @@ const schema = z.object({
   HYPERLIQUID_TIMEOUT_MS: z.coerce.number().int().min(1000).default(8000),
   // Watchdog: reconnect when the Hyperliquid socket is silent for this long
   HYPERLIQUID_WS_SILENCE_MS: z.coerce.number().int().min(5000).default(20000),
-  // Live prices pushed to browsers are coalesced per symbol to this interval
-  WS_PUSH_INTERVAL_MS: z.coerce.number().int().min(50).default(250),
+  // Live prices pushed to browsers are coalesced per symbol to this interval.
+  // Lowered from 250 ms to 100 ms so the browser never adds a visible delay on top of the Hyperliquid feed.
+  WS_PUSH_INTERVAL_MS: z.coerce.number().int().min(50).default(100),
+  // Subscribe to the Hyperliquid "bbo" channel (top of book on every block) in addition to "l2Book" (full depth, slower snapshots).
+  // The best bid / ask shown and used for fills is then as fresh as the exchange itself.
+  HYPERLIQUID_BBO_ENABLED: z.enum(['true', 'false']).default('true'),
+  // Source-time freshness (B01): an exchange timestamp that jumps more than this far AHEAD of the normal feed delay is rejected as a future timestamp
+  FEED_FUTURE_TOLERANCE_MS: z.coerce.number().int().min(100).default(1000),
+  // REST fallback for the mark / oracle context: how often it may run and how old the websocket mark must be before it runs
+  CTX_POLL_INTERVAL_MS: z.coerce.number().int().min(1000).default(2000),
+  CTX_POLL_WHEN_OLDER_THAN_MS: z.coerce.number().int().min(500).default(2500),
+  // A subscribed symbol whose book / mark stream goes silent for this long (while the socket itself is alive) is re-subscribed
+  SYMBOL_STALL_RESUBSCRIBE_MS: z.coerce.number().int().min(2000).default(3000),
+  // Which value the "price" field of the public price feed carries: mid (book mid, default), last (last trade, like the Hyperliquid chart)
+  // or mark (like the Hyperliquid header). The trading engine itself always uses the real book, this only changes what is DISPLAYED.
+  PRICE_DISPLAY_SOURCE: z.enum(['mid', 'last', 'mark']).default('mid'),
   // How often resting limit / stop / TP / SL orders are checked against the live book
   ORDER_MATCHER_INTERVAL_MS: z.coerce.number().int().min(100).default(500),
 
@@ -113,3 +131,17 @@ export const staleBookMs = env.STALE_BOOK_MS;
 export const staleMarkMs = env.STALE_MARK_MS ?? env.STALE_PRICE_MS;
 export const delayedMarkMs = Math.min(env.DELAYED_MARK_MS, staleMarkMs);
 export const fundingEnabled = env.FUNDING_ENABLED === 'true';
+export const bboEnabled = env.HYPERLIQUID_BBO_ENABLED === 'true';
+
+// Value for Fastify's trustProxy option (B35)
+// A hop count is turned into a function (the first N proxies are trusted), the other forms are passed on as they are.
+export const trustProxySetting: boolean | string[] | ((address: string, hop: number) => boolean) = (() => {
+  const raw = env.TRUST_PROXY.trim();
+  if (raw === 'true') return true;
+  if (raw === 'false' || raw === '') return false;
+  if (/^\d+$/.test(raw)) {
+    const hops = Number(raw);
+    return (_address: string, hop: number) => hop < hops;
+  }
+  return raw.split(',').map((s) => s.trim()).filter(Boolean);
+})();

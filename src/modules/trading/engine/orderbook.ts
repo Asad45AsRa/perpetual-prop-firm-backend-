@@ -24,6 +24,17 @@ export interface BookSnapshot {
   exchangeTime: number | null;
   // Increases with every accepted update. Proof of ordering for audits.
   seq: number;
+  // Exchange time (ms) of the full L2 depth this snapshot was built from. exchangeTime is the NEWEST source time of the snapshot:
+  // the top of the book may be newer than the depth when the faster "bbo" channel patched it. Absent = same as exchangeTime.
+  l2Time?: number | null;
+  // Local receive time (ms) of that L2 depth. Absent = same as receivedAt. The depth must be fresh on its own (spec: BBO / L2 <= 2 s).
+  l2ReceivedAt?: number;
+  // Exchange time (ms) of the last best bid / offer patch applied to the top of the book (absent = no patch)
+  bboTime?: number | null;
+  // Extra delivery delay (ms) of the top of the book / of the L2 depth compared with the fastest recent delivery of the same stream.
+  // Added to the receive age, so a message that sat in a queue or a slow connection is never treated as fresher than it is (B01).
+  sourceLagMs?: number;
+  l2SourceLagMs?: number;
 }
 
 export interface ConsumeResult {

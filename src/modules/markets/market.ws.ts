@@ -6,7 +6,7 @@ import type { BookSnapshot } from '../trading/engine/orderbook';
 import { presentBook, resolveGroup } from './book-grouping';
 import { isCandleInterval } from './candle.service';
 import { CANDLE_INTERVALS, type CandleInterval } from './hyperliquid.client';
-import { priceFeed, type CandleTick, type PriceTick, type TradeTick } from './price-feed';
+import { displayPriceOf, priceFeed, type CandleTick, type PriceTick, type TradeTick } from './price-feed';
 import { marketStats, presentTrade } from './terminal.service';
 
 // =====================================================================
@@ -87,7 +87,12 @@ export async function marketWebSocket(app: FastifyInstance) {
     return {
       type: 'price',
       symbol: tick.symbol,
-      price: tick.mid.toString(),
+      // PRICE_DISPLAY_SOURCE decides what "price" carries: book mid (default), last trade or mark. "mid" below is always the book mid.
+      price: displayPriceOf(tick).toString(),
+      mid: tick.mid.toString(),
+      // Newest public trade (what the Hyperliquid chart shows) and its exchange time
+      last: tick.last?.toString() ?? null,
+      lastAt: tick.lastAt,
       bid: tick.bid?.toString() ?? null,
       ask: tick.ask?.toString() ?? null,
       mark: tick.mark?.toString() ?? null,

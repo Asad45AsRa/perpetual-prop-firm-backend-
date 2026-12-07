@@ -1,20 +1,49 @@
 import cron from 'node-cron';
 import { env, fundingEnabled } from '../config/env';
 import { logger } from '../config/logger';
-import { prisma } from '../config/prisma';
+import { prisma, type Tx } from '../config/prisma';
 import { toD, ZERO } from '../utils/decimal';
 import { audit } from '../modules/audit/audit.service';
 import { syncPurchaseWithPlisio } from '../modules/payments/payments.service';
-import { applyPendingFunding, captureFundingBoundary, hourStartOf } from '../modules/markets/funding.service';
+import { applyPendingFunding, captureFundingBoundary, hourStartOf, replayMissedFundingBoundaries } from '../modules/markets/funding.service';
 import { runAbuseScan } from '../modules/risk/abuse.service';
 import { runDailyReset, runForcedCloseWorker, runRiskMonitor } from '../modules/risk/risk.service';
 import { startOrderMatcher, stopOrderMatcher } from '../modules/trading/order-matcher';
 
-// Runs a job and logs failures instead of crashing the process.
+// Stable 31 bit key of a lock name (FNV-1a), used for the PostgreSQL advisory lock.
+function lockKeyOf(name: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < name.length; i++) {
+    h ^= name.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h & 0x7fffffff;
+}
+
+// B32: DATABASE level mutual exclusion between several server instances. The in-process guards (monitorRunning, forcedRunning)
+// only protect one process; this advisory lock is held for the whole job run by a transaction and released automatically when the
+// transaction ends (also when the process dies), so two instances can never run the same job at the same time.
+// Returns null when another instance already holds the lock.
+async function withJobLock<T>(name: string, fn: () => Promise<T>, timeoutMs = 120_000): Promise<T | null> {
+  return prisma.$transaction(
+    async (tx: Tx) => {
+      const rows = await tx.$queryRaw<Array<{ locked: boolean }>>`SELECT pg_try_advisory_xact_lock(${lockKeyOf(name)}::bigint) AS locked`;
+      if (!rows[0]?.locked) return null;
+      return fn();
+    },
+    { timeout: timeoutMs, maxWait: 5_000 },
+  );
+}
+
+// Runs a job and logs failures instead of crashing the process. Scheduled (cron) jobs run under the database lock.
 function safe(name: string, fn: () => Promise<void>) {
   return async () => {
     try {
-      await fn();
+      const ran = await withJobLock(`job:${name}`, async () => {
+        await fn();
+        return true;
+      });
+      if (ran === null) logger.debug({ job: name }, 'Background job skipped: another instance is running it');
     } catch (err) {
       logger.error({ err, job: name }, 'Background job failed');
     }
@@ -24,17 +53,26 @@ function safe(name: string, fn: () => Promise<void>) {
 // Compares every account balance with the sum of its ledger entries.
 // A mismatch means something changed a balance outside the ledger.
 async function reconcileLedger() {
-  const sums = await prisma.ledgerEntry.groupBy({ by: ['accountId'], _sum: { amount: true } });
-  const accounts = await prisma.tradingAccount.findMany({ select: { id: true, balance: true } });
-  const sumByAccount = new Map(sums.map((s) => [s.accountId, toD(s._sum.amount ?? 0)]));
+  // B31: both reads happen in ONE REPEATABLE READ transaction, so they see the same committed state. A fill that commits between the two
+  // reads can no longer produce a false mismatch (a balance and a ledger sum from different moments).
+  const { accounts, sumByAccount } = await prisma.$transaction(
+    async (tx: Tx) => {
+      const sums = await tx.ledgerEntry.groupBy({ by: ['accountId'], _sum: { amount: true } });
+      const rows = await tx.tradingAccount.findMany({ select: { id: true, balance: true } });
+      return { accounts: rows, sumByAccount: new Map(sums.map((s) => [s.accountId, toD(s._sum.amount ?? 0)])) };
+    },
+    { isolationLevel: 'RepeatableRead', timeout: 60_000, maxWait: 5_000 },
+  );
 
   let mismatches = 0;
   for (const a of accounts) {
     const ledgerTotal = sumByAccount.get(a.id) ?? ZERO;
     if (!toD(a.balance).eq(ledgerTotal)) {
+      // A true discrepancy: the evidence (balance, ledger total, difference, time) is preserved in the audit log
       mismatches++;
-      logger.error({ accountId: a.id, balance: a.balance.toString(), ledgerTotal: ledgerTotal.toString() }, 'LEDGER MISMATCH');
-      await audit({ action: 'ledger.mismatch', entity: 'TradingAccount', entityId: a.id, metadata: { balance: a.balance.toString(), ledgerTotal: ledgerTotal.toString() } });
+      const difference = toD(a.balance).minus(ledgerTotal);
+      logger.error({ accountId: a.id, balance: a.balance.toString(), ledgerTotal: ledgerTotal.toString(), difference: difference.toString() }, 'LEDGER MISMATCH');
+      await audit({ action: 'ledger.mismatch', entity: 'TradingAccount', entityId: a.id, metadata: { balance: a.balance.toString(), ledgerTotal: ledgerTotal.toString(), difference: difference.toString(), checkedAt: new Date().toISOString() } });
     }
   }
   logger.info({ accounts: accounts.length, mismatches }, 'Ledger reconciliation finished');
@@ -77,9 +115,28 @@ let forcedRunning = false;
 let forcedTimer: NodeJS.Timeout | null = null;
 
 // Midnight ordering (Calculation V5.1 CE-11): book the funding of the closing hour first, then judge the prior day and open the new one.
+// Missed boundaries are replayed first, so the closing hour exists even after a restart over midnight.
 async function dailyResetInOrder() {
-  if (fundingEnabled) await applyPendingFunding();
+  if (fundingEnabled) {
+    await replayMissedFundingBoundaries();
+    await applyPendingFunding();
+  }
   await runDailyReset();
+}
+
+// B32: everything that must be finished BEFORE the API accepts requests after a (re)start: missed funding hours, the midnight reset and
+// the forced closes that were running when the process stopped. Safe to run on every start (every step is idempotent).
+export async function runStartupRecovery() {
+  await withJobLock('startup-recovery', async () => {
+    await dailyResetInOrder();
+    // Several steps, because a forced close needs up to three depth attempts (0 / 500 / 1000 ms) and the backstop afterwards
+    for (let i = 0; i < 4; i++) {
+      const progressed = await runForcedCloseWorker();
+      if (progressed === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    }
+    logger.info('Startup recovery finished');
+  });
 }
 const tasks: cron.ScheduledTask[] = [];
 
@@ -89,7 +146,7 @@ export function startJobs() {
     if (monitorRunning) return;
     monitorRunning = true;
     try {
-      await runRiskMonitor();
+      await withJobLock('worker:risk-monitor', () => runRiskMonitor(), 30_000);
     } catch (err) {
       logger.error({ err }, 'Risk monitor failed');
     } finally {
@@ -103,7 +160,7 @@ export function startJobs() {
     if (forcedRunning) return;
     forcedRunning = true;
     try {
-      await runForcedCloseWorker();
+      await withJobLock('worker:forced-close', () => runForcedCloseWorker(), 30_000);
     } catch (err) {
       logger.error({ err }, 'Forced close worker failed');
     } finally {
@@ -119,7 +176,11 @@ export function startJobs() {
   if (fundingEnabled) {
     tasks.push(
       // Funding: snapshot of the open positions exactly on every UTC hour (6-field cron: second 0)
-      cron.schedule('0 0 * * * *', safe('funding-capture', async () => void (await captureFundingBoundary(hourStartOf(Date.now())))), utc),
+      // A boundary that was missed earlier (restart, outage) is replayed in the same run, oldest first
+      cron.schedule('0 0 * * * *', safe('funding-capture', async () => {
+        await replayMissedFundingBoundaries();
+        await captureFundingBoundary(hourStartOf(Date.now()));
+      }), utc),
       // Post the funding of closed hours as soon as the official rate is published (retries until it is)
       cron.schedule('20 * * * * *', safe('funding-apply', async () => void (await applyPendingFunding())), utc),
     );

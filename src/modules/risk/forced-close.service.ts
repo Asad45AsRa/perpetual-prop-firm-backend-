@@ -83,7 +83,8 @@ export async function startForcedClose(tx: Tx, accountId: string, kind: ForcedCl
     },
   });
   if (legs.length === 0) return batch;
-  await recordAccountEvent(tx, accountId, 'FORCED_CLOSE', { batchId: batch.id, kind, legs: legs.map((l) => ({ symbol: l.symbol, side: l.side, qty: l.originalQty })) });
+  // decisionAt = when the risk decision opened this batch (the first depth attempt starts right after it)
+  await recordAccountEvent(tx, accountId, 'FORCED_CLOSE', { batchId: batch.id, kind, decisionAt: batch.startedAt.toISOString(), legs: legs.map((l) => ({ symbol: l.symbol, side: l.side, qty: l.originalQty })) });
   await stepForcedClose(tx, batch.id, new Date());
   return tx.forcedCloseBatch.findUniqueOrThrow({ where: { id: batch.id } });
 }
@@ -95,13 +96,16 @@ function referenceInputs(symbol: string) {
   const bid = book ? bestBid(book) : null;
   const ask = book ? bestAsk(book) : null;
   const now = Date.now();
+  // The mark and the oracle come from the same context message, so they share one age (REST values are aged from the request time).
+  // The book age is the effective age of the top of the book: time since receipt plus the extra delivery delay (source-time freshness).
+  const ages = priceFeed.bookAgesMs(symbol, now);
   return {
     mark: mark?.mark ?? null,
     markAgeMs: mark ? now - mark.receivedAt : null,
     oracle: mark?.oracle ?? null,
     oracleAgeMs: mark ? now - mark.receivedAt : null,
     mid: bid && ask ? bid.plus(ask).div(2) : null,
-    midAgeMs: book ? now - book.receivedAt : null,
+    midAgeMs: ages ? Math.max(ages.top, ages.depth) : null,
   };
 }
 
@@ -193,7 +197,12 @@ export async function stepForcedClose(tx: Tx, batchId: string, now: Date = new D
   const flatAfter = finalPositions.length === 0;
 
   if (flatAfter) {
-    await tx.forcedCloseBatch.update({ where: { id: batch.id }, data: { legs: legs as unknown as Prisma.InputJsonArray, state: 'COMPLETED', completedAt: now } });
+    // B07: completedAt is taken AFTER every closing fill, ledger entry and backstop of this step was written, never from the time the
+    // worker step started. It is also never earlier than the newest fill of the batch (clock reads inside one transaction can differ).
+    const lastFill = await tx.fill.findFirst({ where: { accountId: batch.accountId, attemptId: { startsWith: `forced:${batch.id}:` } }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } });
+    const wallClock = new Date();
+    const completedAt = lastFill && lastFill.createdAt.getTime() > wallClock.getTime() ? lastFill.createdAt : wallClock;
+    await tx.forcedCloseBatch.update({ where: { id: batch.id }, data: { legs: legs as unknown as Prisma.InputJsonArray, state: 'COMPLETED', completedAt } });
     // Leave the carrier orders in a final state (they were kept out of the account clean-up while the close ran)
     await tx.order.updateMany({
       where: { accountId: batch.accountId, clientOrderId: { startsWith: `forced:${batch.id}:` }, status: { in: ['NEW', 'PARTIALLY_FILLED'] } },

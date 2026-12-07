@@ -11,7 +11,7 @@ import { estimateLiquidationPrice, type LiquidationLeg } from './engine/liquidat
 import { isBookMarketable } from './engine/matching';
 import { isDivergenceExceeded } from './engine/market-policy';
 import { bestAsk, bestBid } from './engine/orderbook';
-import { classifyOrder, openingSideOf } from './engine/positions';
+import { classifyOrder, closingLegOf, openingSideOf } from './engine/positions';
 import { previewExit, validateBracketLeg } from './engine/protective';
 import { checkPrice, checkSize } from './engine/validation';
 import { computeCapacity, legsFromRows, liquidityLimitUsd, liveQuote, loadState, reservationFor, type BracketParams } from './order-engine';
@@ -236,6 +236,12 @@ export async function previewOrder(tx: Tx, input: PreviewInput) {
     if (!rejection) rejection = { code, message, ...(stableCode ? { stableCode } : {}), ...(details ? { details } : {}) };
   };
   if (account.status !== 'ACTIVE' && !(account.status === 'PASS_CANDIDATE' && reduceOnly)) fail('ACCOUNT_NOT_ACTIVE', 'This account cannot trade', ['BREACHED', 'DISABLED', 'CLOSURE_PENDING'].includes(account.status) ? 'ACCOUNT_BREACHED' : 'ACCOUNT_NOT_ACTIVE');
+  // B18: a reduce-only order must report the POSITION reason (never a liquidity message): no position, or larger than the position
+  if (reduceOnly) {
+    const closingLeg = symbolRows.find((r) => r.side === closingLegOf(input.side));
+    if (!closingLeg || closingLeg.size.lte(0)) fail('NO_POSITION', 'There is no open position to reduce', 'REDUCE_ONLY_NO_POSITION');
+    else if (size.gt(closingLeg.size)) fail('REDUCE_ONLY_EXCESS', `Reduce-only quantity is larger than the open position (${closingLeg.size.toFixed()}). The order would reverse the position, so it was not accepted.`, 'REDUCE_ONLY_EXCESS');
+  }
   if (checkSize(size, { sizeStep: market.sizeStep, minSize: market.minSize }) !== 'OK') fail('INVALID_LOT', `Size must be a multiple of ${market.sizeStep.toString()} (minimum ${market.minSize.toString()})`);
   if (limit && !checkPrice(limit, { pricePrecision: market.pricePrecision, priceTick: market.priceTick })) fail('INVALID_TICK', `Price must be a multiple of ${market.priceTick.toString()}`);
   if (input.postOnly && marketable) fail('POST_ONLY_WOULD_TAKE', 'A post-only order would execute immediately', 'POST_ONLY_WOULD_CROSS');
@@ -299,8 +305,11 @@ export async function previewOrder(tx: Tx, input: PreviewInput) {
     grossExposure: before.grossWithOrders.toFixed(2),
     grossExposureLimit: grossCapUsd.toFixed(2),
     // Largest valid notional of a NEW entry right now and the rule that sets it
-    maxNotionalUsd: binding ? binding.maxNotionalUsd.toFixed(2) : null,
-    binding: binding ? { code: binding.code, message: binding.message } : null,
+    // B08: the legacy fields describe ACTIONABLE capacity as well. A breached / locked / unverified account shows 0 and the real reason,
+    // the figure that ignores the account state is only available under the explicit "theoretical" name.
+    maxNotionalUsd: capacity.binding === 'ACCOUNT_NOT_ACTIVE' ? '0.00' : binding ? binding.maxNotionalUsd.toFixed(2) : null,
+    binding: capacity.binding === 'ACCOUNT_NOT_ACTIVE' ? { code: 'ACCOUNT_NOT_ACTIVE', message: 'This account cannot open new positions' } : binding ? { code: binding.code, message: binding.message } : null,
+    theoreticalMaxNotionalUsd: binding ? binding.maxNotionalUsd.toFixed(2) : null,
     // Actionable capacity of the ticket: a locked / breached / unverified account shows 0 here even when free margin is positive
     capacity: {
       maxNotionalUsd: capacity.maxNotional.toFixed(2),

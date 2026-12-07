@@ -540,13 +540,27 @@ const FUNDING_SETTLE_WAIT_MS = 30 * 60_000;
 
 // Realized balance of the account at a UTC boundary, rebuilt from the append-only ledger (the last entry before the boundary).
 // A late or repeated job therefore gets exactly the same value as an on-time one.
+// B06: funding is assigned by its ECONOMIC hour, not by its commit time. A funding payment of an hour that ended at or before the
+// boundary but was booked after the boundary (late rate, restart, retry) still belongs to the closing day, so it is added here.
 async function realizedBalanceAt(tx: Tx, accountId: string, boundary: Date, fallback: Decimal): Promise<Decimal> {
   const last = await tx.ledgerEntry.findFirst({
     where: { accountId, createdAt: { lt: boundary } },
     orderBy: { createdAt: 'desc' },
     select: { balanceAfter: true },
   });
-  return last ? toD(last.balanceAfter) : fallback;
+  const base = last ? toD(last.balanceAfter) : fallback;
+
+  // Funding rows whose economic hour is the closing hour (hourStart <= boundary) and that were booked at or after the boundary
+  const lateRows = await tx.fundingPayment.findMany({
+    where: { accountId, hourStart: { lte: boundary }, appliedAt: { gte: boundary } },
+    select: { id: true },
+  });
+  if (lateRows.length === 0) return base;
+  const lateEntries = await tx.ledgerEntry.findMany({
+    where: { accountId, type: 'FUNDING', refType: 'funding', refId: { in: lateRows.map((r: { id: string }) => r.id) }, createdAt: { gte: boundary } },
+    select: { amount: true },
+  });
+  return lateEntries.reduce((sum: Decimal, e: { amount: unknown }) => sum.plus(toD(e.amount as never)), base);
 }
 
 // Snaps the "UTC day-start realized balance" of one account and stores the immutable daily snapshot (unique per account and
@@ -562,8 +576,14 @@ async function resetOneAccount(accountId: string, boundary: Date, now: Date): Pr
 
       // Midnight ordering (CE-11): 1) the funding of the closing hour is booked, 2) the PRIOR day is judged with the old day-start
       // floor, 3) only then the new realized balance is snapshotted. A confirmed breach is never reset away.
-      const unsettled = await tx.fundingPayment.count({ where: { accountId, appliedAt: null, hourStart: { lt: boundary } } });
+      // B06: the payment of the boundary hour itself (hourStart == boundary) is the closing-hour funding and must be settled too,
+      // so the comparison is "<=" (the old "<" skipped exactly-midnight rows).
+      const unsettled = await tx.fundingPayment.count({ where: { accountId, appliedAt: null, hourStart: { lte: boundary } } });
       if (unsettled > 0 && now.getTime() - boundary.getTime() < FUNDING_SETTLE_WAIT_MS) return false;
+      if (unsettled > 0) {
+        // The wait is over: continue under the approved policy, but leave evidence that closing-hour funding was still unresolved
+        logger.error({ accountId, unsettled, boundary: boundary.toISOString() }, 'Daily reset continues with unresolved closing-hour funding');
+      }
       await enforceInTx(tx, accountId);
       const stillActive = await tx.tradingAccount.findUniqueOrThrow({ where: { id: accountId }, select: { status: true } });
       if (stillActive.status !== 'ACTIVE') return false;
@@ -711,7 +731,10 @@ export async function getRiskStatus(accountId: string) {
   // Evaluation progress uses the ELIGIBLE closed net (closed PnL - booked fees + min(0, net funding)) plus floating PnL minus the exit fees
   const eligible = await eligibleNetOf(prisma, accountId);
   const eligibleProjected = eligible.net.plus(snapshot.unrealizedPnl).minus(exitFees);
-  const targetProgressPct = r.targetEnabled && r.profitTarget.gt(0) ? Decimal.min(100, Decimal.max(0, eligibleProjected.div(r.profitTarget).mul(100))) : new Decimal(0);
+  // OFFICIAL progress (B05): clamped ELIGIBLE CLOSED net / target. Floating PnL, exit fees and positive funding never count here.
+  const targetProgressPct = r.targetEnabled && r.profitTarget.gt(0) ? Decimal.min(100, Decimal.max(0, eligible.net.div(r.profitTarget).mul(100))) : new Decimal(0);
+  // PROJECTED progress is informational only (closed net + floating PnL - estimated exit fees). It never decides a pass.
+  const projectedProgressPct = r.targetEnabled && r.profitTarget.gt(0) ? Decimal.min(100, Decimal.max(0, eligibleProjected.div(r.profitTarget).mul(100))) : new Decimal(0);
   const usage = riskUsage({ dailyLoss: r.dailyLoss, dailyAllowance: r.dailyAllowance, drawdown: r.drawdown, drawdownLimit: r.drawdownLimit });
 
   const [totals, wins, losses, tradingDays] = await Promise.all([
@@ -789,7 +812,11 @@ export async function getRiskStatus(accountId: string) {
       // Starting balance + projected eligible net (floating PnL and positive funding are not eligible closed profit)
       netProjected: rules.startingBalance.plus(eligibleProjected).toString(),
       progressPct: targetProgressPct.toFixed(2),
-      remaining: Decimal.max(0, r.profitTarget.minus(eligibleProjected)).toString(),
+      // Informational projection (floating PnL and estimated exit fees included), kept separate from the official progress
+      projectedProgressPct: projectedProgressPct.toFixed(2),
+      // Remaining official target: based on the eligible closed net only
+      remaining: Decimal.max(0, r.profitTarget.minus(eligible.net)).toString(),
+      projectedRemaining: Decimal.max(0, r.profitTarget.minus(eligibleProjected)).toString(),
       // Evaluation-only eligible closed net trading result (closed PnL - booked fees + min(0, net booked funding))
       eligibleClosedNet: eligible.net.toString(),
       closedRealizedPnl: eligible.closedPnl.toString(),
