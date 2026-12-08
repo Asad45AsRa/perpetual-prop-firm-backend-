@@ -136,6 +136,8 @@ const TRADE_BUFFER_SIZE = 200;
 const DEPTH_BAND_PCT = new Decimal('0.01');
 const DEPTH_WINDOW_MS = 30_000;
 const DEPTH_SAMPLE_MIN_GAP_MS = 250;
+// How long a requestDepth() call keeps a symbol at the front of the depth refresh queue
+const DEPTH_INTEREST_TTL_MS = 30_000;
 
 // Delayed = mark older than DELAYED_MARK_MS, Paused = book or mark older than the hard limit
 export type FeedStatus = 'LIVE' | 'DELAYED' | 'PAUSED';
@@ -292,6 +294,9 @@ class PriceFeed extends EventEmitter {
   // Diagnostics per symbol: L2 messages received from the socket / refused as out of order / depth refreshes done through REST
   private l2Stats = new Map<string, { received: number; dropped: number; restRefreshes: number }>();
   private depthRefreshing = new Set<string>();
+  // Symbols that a client (websocket book channel) or the order matcher (working orders) currently looks at: symbol -> last request time.
+  // Their depth is refreshed first when it ages (the refresh rules and the 10 per second cap themselves are unchanged).
+  private depthInterest = new Map<string, number>();
   // Time the current socket opened (stall checks wait for a grace period after it)
   private connectedAt = 0;
   private rejectedFuture = 0;
@@ -373,6 +378,7 @@ class PriceFeed extends EventEmitter {
     this.lastResubscribeAt.delete(symbol);
     this.verification.delete(symbol);
     this.lastRejection.delete(symbol);
+    this.depthInterest.delete(symbol);
   }
 
   // Live candles on demand. Every call must be paired with one unsubscribeCandle call.
@@ -948,10 +954,18 @@ class PriceFeed extends EventEmitter {
   // The L2 depth must be <= 2 s old for trading. When the websocket l2Book pushes slow down, the depth of a symbol that is about to age out
   // is re-read through REST (one l2Book call has weight 2). The result goes through the normal ingestion (ordering, delivery-delay and
   // crossed-book checks), so it can never make a book look fresher than it is. At most 10 symbols per second.
+  // Marks a symbol as wanted: its full depth is kept fresh with priority (see refreshAgingDepth).
+  requestDepth(symbol: string, now = Date.now()): void {
+    if (this.tracked.has(symbol)) this.depthInterest.set(symbol, now);
+  }
+
   refreshAgingDepth(now = Date.now()): string[] {
     if (this.stopped || this.ws?.readyState !== WebSocket.OPEN) return [];
     const due: TrackedMarket[] = [];
-    for (const [symbol, coin] of this.tracked) {
+    // Symbols with a recent depth request come first, then the rest in their normal order (nothing is skipped)
+    const interested = (symbol: string) => now - (this.depthInterest.get(symbol) ?? -Infinity) <= DEPTH_INTEREST_TTL_MS;
+    const ordered = [...this.tracked.entries()].sort((a, b) => Number(interested(b[0])) - Number(interested(a[0])));
+    for (const [symbol, coin] of ordered) {
       const book = this.books.get(symbol);
       if (!book || this.depthRefreshing.has(symbol)) continue;
       const depthAge = bookAgesOf(book, now, currentFeedClock()).depth;
