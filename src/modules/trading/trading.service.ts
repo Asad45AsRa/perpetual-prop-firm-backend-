@@ -11,6 +11,7 @@ import { listAccountEventsSince, recordAccountEvent } from './account-events';
 import { ACTIVE_STATUSES, cancelOrderRow, lockAccount, submitOrder, type OrderParams, type PriceInput } from './order-engine';
 import { previewOrder, type PreviewInput } from './order-preview';
 import { assertOrderSafety } from './order-safety';
+import { buildTradeHistory } from './trade-history';
 import { tradingEvents } from './trading-events';
 
 // =====================================================================
@@ -352,5 +353,67 @@ export async function listFundingPayments(userId: string, accountId: string, lim
       amount: r.amount?.toString() ?? null,
       time: r.hourStart.toISOString(),
     })),
+  };
+}
+// Closed trades with their real open time, duration, entry + exit fees and funding (rebuilt from every fill,
+// see trade-history.ts), the ledger balance per UTC day and the totals that reconcile them.
+// shortcut: replays the account's whole history on each call; fine for prop accounts, page it if one grows past ~50k fills.
+export async function getTradeHistory(userId: string, accountId: string) {
+  const account = await assertOwner(userId, accountId);
+  const [fills, funding, ledger] = await Promise.all([
+    prisma.fill.findMany({ where: { accountId }, include: { market: { select: { symbol: true } } }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] }),
+    prisma.fundingPayment.findMany({ where: { accountId, appliedAt: { not: null }, amount: { not: null } }, include: { market: { select: { symbol: true } } } }),
+    prisma.ledgerEntry.findMany({ where: { accountId }, orderBy: { createdAt: 'asc' }, select: { type: true, amount: true, balanceAfter: true, createdAt: true } }),
+  ]);
+  const history = buildTradeHistory(
+    fills.map((f) => ({ id: f.id, symbol: f.market.symbol, side: f.side, price: toD(f.price), size: toD(f.size), fee: toD(f.fee), realizedPnl: toD(f.realizedPnl), at: f.createdAt })),
+    funding.map((f) => ({ symbol: f.market.symbol, amount: toD(f.amount!), at: f.hourStart })),
+  );
+
+  // Ledger balance at the end of each UTC day (the last point is the current booked balance)
+  const byDay = new Map<string, { time: string; balance: string }>();
+  for (const e of ledger) byDay.set(e.createdAt.toISOString().slice(0, 10), { time: e.createdAt.toISOString(), balance: e.balanceAfter.toString() });
+
+  const sum = (rows: { amount: unknown }[]) => rows.reduce<Decimal>((s, r) => s.plus(toD(r.amount as never)), new Decimal(0));
+  const gross = fills.reduce((s, f) => s.plus(toD(f.realizedPnl)), new Decimal(0));
+  const fees = fills.reduce((s, f) => s.plus(toD(f.fee)), new Decimal(0));
+  const fundingNet = sum(ledger.filter((e) => e.type === 'FUNDING'));
+  const ledgerResult = toD(account.balance).minus(toD(account.startingBalance));
+  const tradingNet = gross.minus(fees);
+
+  return {
+    accountId,
+    asOf: new Date().toISOString(),
+    trades: history.trades.map((t) => ({
+      id: t.id,
+      symbol: t.symbol,
+      side: t.side,
+      size: t.size.toString(),
+      entryPrice: t.entryPrice.toString(),
+      exitPrice: t.exitPrice.toString(),
+      openedAt: t.openedAt?.toISOString() ?? null,
+      closedAt: t.closedAt.toISOString(),
+      durationSec: t.openedAt ? Math.round((t.closedAt.getTime() - t.openedAt.getTime()) / 1000) : null,
+      gross: t.gross.toString(),
+      fees: t.entryFee.plus(t.exitFee).toString(),
+      funding: t.funding.toString(),
+      net: t.net.toString(),
+    })),
+    balanceSeries: [...byDay.entries()].map(([date, p]) => ({ date, ...p })),
+    totals: {
+      startingBalance: toD(account.startingBalance).toString(),
+      balance: toD(account.balance).toString(),
+      grossRealizedPnl: gross.toString(),
+      fees: fees.toString(),
+      // Net trading result: realized PnL minus every trading fee (funding excluded)
+      netTradingResult: tradingNet.toString(),
+      funding: fundingNet.toString(),
+      // Balance change since the start (trading + funding + payouts / adjustments)
+      ledgerResult: ledgerResult.toString(),
+      otherAdjustments: ledgerResult.minus(tradingNet).minus(fundingNet).toString(),
+      // Entry fees / funding of positions still open: not part of a closed trade yet
+      openPositionFees: history.openFees.toString(),
+      openPositionFunding: history.openFunding.toString(),
+    },
   };
 }

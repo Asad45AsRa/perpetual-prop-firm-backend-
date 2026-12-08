@@ -25,6 +25,8 @@ export interface PositionView {
   markPrice: Decimal;
   notional: Decimal;
   leverage: number;
+  // Start of the current position epoch (adding keeps it, a reversal starts a new one)
+  openedAt?: Date;
   // Initial margin held by the position
   margin: Decimal;
   // |size| x mark x (0.5 / symbol max leverage)
@@ -73,6 +75,7 @@ export interface StoredLeg {
   entryPrice: Decimal;
   margin: Decimal;
   leverage: number;
+  openedAt?: Date;
   // Last mark stored with the position (used only while the live mark is stale)
   storedMark: Decimal;
   // Maximum leverage the symbol permits
@@ -148,6 +151,7 @@ export async function loadAccountInputs(tx: Tx, accountId: string): Promise<Acco
       entryPrice: toD(p.entryPrice),
       margin: toD(p.margin),
       leverage: p.leverage,
+      openedAt: p.openedAt,
       storedMark: toD(p.markPrice),
       maxLeverage: p.market.maxLeverage,
     })),
@@ -175,6 +179,7 @@ export function computeSnapshot(inputs: AccountInputs): AccountSnapshot {
       markPrice: mark,
       notional: l.size.mul(mark),
       leverage: l.leverage,
+      openedAt: l.openedAt,
       margin: l.margin,
       maintenanceMargin: maintenanceMargin(l.size.mul(mark), l.maxLeverage),
       unrealizedPnl: unrealizedPnl(l.side, l.size, l.entryPrice, mark),
@@ -278,6 +283,7 @@ export function presentAccountOverview(
       markPrice: p.markPrice.toString(),
       notional: p.notional.toString(),
       leverage: p.leverage,
+      openedAt: p.openedAt?.toISOString() ?? null,
       margin: p.margin.toString(),
       maintenanceMargin: p.maintenanceMargin.toString(),
       maintenanceMarginRef: p.maintenanceMargin.toString(),

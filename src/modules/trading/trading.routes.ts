@@ -290,6 +290,12 @@ export async function tradingRoutes(app: FastifyInstance) {
     return service.listFills(req.user!.id, accountId);
   });
 
+  // Closed trades (open time, duration, fees, funding), daily ledger balance and reconciled totals
+  app.get('/accounts/:accountId/trades', async (req) => {
+    const { accountId } = parse(accountParams, req.params);
+    return service.getTradeHistory(req.user!.id, accountId);
+  });
+
   // Funding history for the terminal's "Funding history" tab
   app.get('/accounts/:accountId/funding', async (req) => {
     const { accountId } = parse(accountParams, req.params);
