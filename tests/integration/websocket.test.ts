@@ -19,11 +19,11 @@ const open = (): Promise<{ ws: WebSocket; messages: any[] }> =>
   });
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-let clock = 1_000;
 const feed = (symbol: string, price: number, ageMs = 0) => {
   const now = Date.now() - ageMs;
-  // Increasing exchange time: the feed drops anything older than the stored book
-  priceFeed.ingestBook(symbol, [lv(price - 5, 1)], [lv(price + 5, 1)], ++clock, now);
+  // Realistic exchange time (receive time minus 20 ms). Each call starts from a clean book so an aged update is not refused as a replay.
+  (priceFeed as unknown as { books: Map<string, unknown> }).books.delete(symbol);
+  priceFeed.ingestBook(symbol, [lv(price - 5, 1)], [lv(price + 5, 1)], now - 20, now);
   priceFeed.ingestMark(symbol, { markPx: String(price), oraclePx: String(price), funding: '0.00001' }, now);
 };
 

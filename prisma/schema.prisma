@@ -404,6 +404,13 @@ model TradingAccount {
   dayStartEquity   Decimal       @default(0) @db.Decimal(20, 8)
   dayStartBalance  Decimal       @default(0) @db.Decimal(20, 8)
   lastDailyResetAt DateTime?
+  // RK-02: RESET_PENDING hold. While set, the prior-day floor is kept, new exposure and payout decisions are blocked and no daily snapshot is written.
+  resetHoldSince       DateTime?
+  resetHoldBoundary    DateTime?
+  resetHoldReason      String?
+  resetHoldEscalatedAt DateTime?
+  resetHoldApprovedBy  String?
+  resetHoldApprovedAt  DateTime?
   statusReason     String?
   // Can only be changed while the account is flat (no positions, no working orders).
   positionMode     PositionMode  @default(ONE_WAY)
@@ -830,6 +837,69 @@ model FundingBoundary {
   capturedAt DateTime @default(now())
   mode       String   @default("LIVE")
   positions  Int      @default(0)
+  // CL-03: completion is tracked in separate steps. A row exists for every hour that was attempted, also an incomplete one.
+  // captureComplete = every position of the hour was resolved (also the hours with ZERO positions are recorded explicitly)
+  captureComplete    Boolean   @default(true)
+  // Positions whose quantity could not be proven for this hour (the hour stays incomplete until they are resolved)
+  unresolved         Int       @default(0)
+  // referenceComplete = every payment of the hour has its oracle price and rate; settlementComplete = every payment is booked
+  referenceComplete  Boolean   @default(false)
+  settlementComplete Boolean   @default(false)
+  riskEvaluated      Boolean   @default(false)
+  completedAt        DateTime?
+  updatedAt          DateTime  @default(now()) @updatedAt
+}
+
+// CL-03: contiguous verified watermark. Every hour up to and including settledThrough is captured, referenced, settled and risk evaluated.
+model FundingWatermark {
+  id             String   @id
+  settledThrough DateTime
+  updatedAt      DateTime @updatedAt
+}
+
+// CL-01: immutable position fact of one account position at one hour boundary (written at the live capture, never changed afterwards).
+model FundingBoundaryPosition {
+  id         String       @id @default(uuid()) @db.Uuid
+  hourStart  DateTime
+  accountId  String       @db.Uuid
+  positionId String       @db.Uuid
+  marketId   String       @db.Uuid
+  side       PositionSide
+  size       Decimal      @db.Decimal(28, 10)
+  epoch      Int
+  source     String       @default("LIVE")
+  createdAt  DateTime     @default(now())
+
+  @@unique([hourStart, positionId])
+  @@index([hourStart])
+}
+
+// CL-02: verified Oracle observation kept durably, with provenance and an integrity hash. economicTime is the funding boundary it belongs to.
+model FundingOracleObservation {
+  id            String    @id @default(uuid()) @db.Uuid
+  marketId      String    @db.Uuid
+  economicTime  DateTime
+  oraclePrice   Decimal   @db.Decimal(28, 10)
+  // WS_MARK | REST_CTX | EXTERNAL:<provider>
+  source        String
+  sourceTime    DateTime?
+  receivedAt    DateTime
+  provenance    Json?
+  integrityHash String
+  createdAt     DateTime  @default(now())
+
+  @@unique([marketId, economicTime, source])
+  @@index([marketId, economicTime])
+}
+
+// RK-03: durable readiness / recovery state (id "trading" = this deployment may accept new exposure, id "recovery" = last completed recovery run)
+model SystemReadiness {
+  id         String   @id
+  state      String
+  reason     String?
+  instanceId String?
+  details    Json?
+  updatedAt  DateTime @updatedAt
 }
 
 model FundingPayment {
@@ -849,6 +919,11 @@ model FundingPayment {
   // Signed: negative = the account paid, positive = the account received
   amount      Decimal?       @db.Decimal(20, 8)
   appliedAt   DateTime?
+  // CL-02 / CL-03: provenance of the oracle price and retry scheduling of rows that wait for a reference (backoff, fair scheduling)
+  oracleSource        String?
+  oracleObservationId String?       @db.Uuid
+  referenceAttempts   Int           @default(0)
+  nextAttemptAt       DateTime?
   createdAt   DateTime       @default(now())
 
   @@unique([positionId, hourStart])

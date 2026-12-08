@@ -6,6 +6,7 @@ import { sha256 } from '../../utils/crypto';
 import { Decimal, toD, ZERO } from '../../utils/decimal';
 import { postLedgerEntry } from '../ledger/ledger.service';
 import { staleBookMs, staleMarkMs } from '../../config/env';
+import { bookAgesOf, currentFeedClock } from '../markets/feed-freshness';
 import { priceFeed } from '../markets/price-feed';
 import { getSetting } from '../settings/settings.service';
 import { resolveMark } from './account-snapshot';
@@ -25,6 +26,7 @@ import { maxOpeningNotional, maxQtyOf } from './engine/capacity';
 import { computeFloors, isHardBreach, type RiskFloors } from '../risk/risk-rules';
 import { rulesOf } from '../risk/account-rules';
 import { assertNoCrossAccountHedge } from '../risk/abuse-guard';
+import { isTradingReady, readinessSnapshot } from '../risk/readiness';
 
 // =====================================================================
 // Transactional order engine (the only code that creates fills and moves positions).
@@ -767,8 +769,8 @@ export function liveQuote(symbol: string, force: boolean, override?: PriceInput,
 // written the quote must still be inside the freshness limits at that moment (book incl. its delivery delay <= 2 s, mark <= 5 s), and the
 // feed itself must still be healthy. Commit time is never treated as decision time.
 export function quoteStillValid(symbol: string, quote: LiveQuote, now = Date.now()): boolean {
-  const bookAge = now - quote.book.receivedAt + (quote.book.sourceLagMs ?? 0);
-  const depthAge = now - (quote.book.l2ReceivedAt ?? quote.book.receivedAt) + (quote.book.l2SourceLagMs ?? quote.book.sourceLagMs ?? 0);
+  // TR-01: absolute source age (exchange time to commit time), never smaller than the receive age plus the delivery lag
+  const { top: bookAge, depth: depthAge } = bookAgesOf(quote.book, now, currentFeedClock());
   return bookAge <= staleBookMs && depthAge <= staleBookMs && now - quote.markAt <= staleMarkMs && priceFeed.isFresh(symbol, now);
 }
 
@@ -904,6 +906,13 @@ export async function submitOrder(tx: Tx, params: OrderParams): Promise<OrderRes
   const type = params.type;
   const exit = type === 'TAKE_PROFIT' || type === 'STOP_LOSS';
   const reduceOnly = exit ? true : params.reduceOnly;
+
+  // RK-02 / RK-03: new exposure is blocked while recovery is not complete (trading readiness) and while this account waits for the
+  // closing-hour funding of a daily reset (RESET_PENDING hold). Cancellation and risk-reducing orders stay available.
+  if (!reduceOnly && !force) {
+    if (!isTradingReady()) reject('TRADING_NOT_READY', 'Trading is temporarily unavailable while the system recovers', { readiness: readinessSnapshot().state });
+    if (account.resetHoldSince) reject('ACCOUNT_RESET_PENDING', 'New positions are blocked until the daily reset of this account is complete', { reason: account.resetHoldReason });
+  }
 
   // Account stage permissions (Risk V5.1 RE-22). Only an ACTIVE account trades. A PASS_CANDIDATE account may still reduce
   // (positions are being resolved). A failed / closing account has zero capacity: the forced close workflow owns its positions.
@@ -1302,7 +1311,7 @@ export async function processWorkingOrder(tx: Tx, orderId: string, ctx: WorkingC
   const order = await tx.order.findUnique({ where: { id: orderId } });
   if (!order || !ACTIVE_STATUSES.includes(order.status as 'NEW')) return none;
 
-  const account = await tx.tradingAccount.findUniqueOrThrow({ where: { id: order.accountId }, select: { status: true } });
+  const account = await tx.tradingAccount.findUniqueOrThrow({ where: { id: order.accountId }, select: { status: true, resetHoldSince: true } });
   // Hard breach / closure outranks every ordinary protective or pending order (the forced close workflow owns the positions)
   if (account.status !== 'ACTIVE' && !(account.status === 'PASS_CANDIDATE' && order.reduceOnly)) {
     await cancelOrderRow(tx, order.id, 'ACCOUNT_INACTIVE');
@@ -1327,6 +1336,8 @@ export async function processWorkingOrder(tx: Tx, orderId: string, ctx: WorkingC
     return none;
   }
   if (opening && (await getSetting('killSwitches')).pauseTrading) return none;
+  // RK-02 / RK-03: an armed opening order waits (no fill) while recovery or the account reset hold is open; protective exits are not blocked
+  if (opening && (!isTradingReady() || account.resetHoldSince)) return none;
 
   // No fills and no triggers on stale or invalid data (Mark / Oracle <= 5 s, BBO / L2 <= 2 s)
   const rawBook = priceFeed.getBook(market.symbol);

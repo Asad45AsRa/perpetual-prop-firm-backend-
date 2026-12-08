@@ -184,7 +184,13 @@ export async function marketWebSocket(app: FastifyInstance) {
     dirtyCandles.clear();
     for (const [client, state] of clients) {
       if (state.price) prices.filter((t) => wants(state, 'price', t.symbol)).forEach((t) => send(client, priceMessage(t)));
-      if (state.book) books.filter((b) => wants(state, 'book', b.symbol)).forEach((b) => send(client, bookMessage(b, state)));
+      if (state.book) {
+        books.filter((b) => wants(state, 'book', b.symbol)).forEach((b) => {
+          // A client looks at this book: keep its full depth fresh
+          priceFeed.requestDepth(b.symbol);
+          send(client, bookMessage(b, state));
+        });
+      }
       if (state.trades) {
         // Newest first, the same order as the REST endpoint
         for (const [symbol, list] of trades) {
@@ -354,6 +360,7 @@ export async function marketWebSocket(app: FastifyInstance) {
           }
           if (state.book && (!channels || channels.includes('book'))) {
             priceFeed.trackedSymbols().filter((s) => wants(state, 'book', s)).forEach((s) => {
+              priceFeed.requestDepth(s);
               const book = priceFeed.getBook(s);
               if (book) send(socket, bookMessage(book, state));
             });

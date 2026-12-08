@@ -23,7 +23,8 @@ export async function wipeDatabase() {
 
 export const lv = (px: string | number, sz: string | number) => ({ px: String(px), sz: String(sz), n: 1 });
 
-let exchangeClock = 1_000;
+// Test-only access to the feed state: setMarket starts every symbol from a clean slate, so an "aged" book is not refused as an older replay
+const feedInternals = priceFeed as unknown as { books: Map<string, unknown>; lagTrackers: Map<string, unknown>; lastBbo: Map<string, unknown>; verification: Map<string, unknown> };
 
 // Replaces the live feed of a symbol (book + mark). "age" makes the data look older.
 export function setMarket(
@@ -33,7 +34,14 @@ export function setMarket(
   const now = Date.now();
   const bids = data.bids ?? [[89990, 10], [89980, 10]];
   const asks = data.asks ?? [[90000, 10], [90010, 10]];
-  priceFeed.ingestBook(symbol, bids.map(([p, s]) => lv(p, s)), asks.map(([p, s]) => lv(p, s)), ++exchangeClock, now - (data.bookAgeMs ?? 0));
+  feedInternals.books.delete(symbol);
+  feedInternals.lagTrackers.delete(`${symbol}|l2`);
+  feedInternals.lagTrackers.delete(`${symbol}|bbo`);
+  feedInternals.lastBbo.delete(symbol);
+  feedInternals.verification.delete(symbol);
+  // The exchange time is the receive time minus a normal 20 ms delivery delay (absolute source-time validation, TR-01)
+  const bookAt = now - (data.bookAgeMs ?? 0);
+  priceFeed.ingestBook(symbol, bids.map(([p, s]) => lv(p, s)), asks.map(([p, s]) => lv(p, s)), bookAt - 20, bookAt);
   const mark = data.mark ?? 90000;
   priceFeed.ingestMark(symbol, { markPx: String(mark), oraclePx: String(data.oracle ?? mark), funding: data.funding ?? '0.0000125' }, now - (data.markAgeMs ?? 0));
 }

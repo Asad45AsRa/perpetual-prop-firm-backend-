@@ -5,7 +5,9 @@ import { prisma, type Tx } from '../config/prisma';
 import { toD, ZERO } from '../utils/decimal';
 import { audit } from '../modules/audit/audit.service';
 import { syncPurchaseWithPlisio } from '../modules/payments/payments.service';
-import { applyPendingFunding, captureFundingBoundary, hourStartOf, replayMissedFundingBoundaries } from '../modules/markets/funding.service';
+import { applyPendingFunding, captureFundingBoundary, hourStartOf, replayMissedFundingBoundaries, verifyFundingRecovery } from '../modules/markets/funding.service';
+import { priceFeed } from '../modules/markets/price-feed';
+import { INSTANCE_ID, recordRecoveryCompleted, recoveryCompletedSince, setReadiness, stopReadinessWatcher } from '../modules/risk/readiness';
 import { runAbuseScan } from '../modules/risk/abuse.service';
 import { runDailyReset, runForcedCloseWorker, runRiskMonitor } from '../modules/risk/risk.service';
 import { startOrderMatcher, stopOrderMatcher } from '../modules/trading/order-matcher';
@@ -113,31 +115,116 @@ let monitorRunning = false;
 let monitorTimer: NodeJS.Timeout | null = null;
 let forcedRunning = false;
 let forcedTimer: NodeJS.Timeout | null = null;
+let recoveryStopped = false;
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+// RK-03: recovery, funding capture / settlement and the daily reset share ONE database lock. They can never interleave, so a restart
+// over a funding boundary cannot run the reset against half-recovered funding. Returns null when another worker holds the sequence.
+const SEQUENCE_LOCK = 'sequence:funding-reset';
+const withSequence = <T>(fn: () => Promise<T>): Promise<T | null> => withJobLock(SEQUENCE_LOCK, fn, 300_000);
 
 // Midnight ordering (Calculation V5.1 CE-11): book the funding of the closing hour first, then judge the prior day and open the new one.
 // Missed boundaries are replayed first, so the closing hour exists even after a restart over midnight.
-async function dailyResetInOrder() {
-  if (fundingEnabled) {
-    await replayMissedFundingBoundaries();
-    await applyPendingFunding();
-  }
-  await runDailyReset();
+// Returns false when the sequence lock is held by another worker (the caller must not treat that as success).
+async function dailyResetInOrder(): Promise<boolean> {
+  const ran = await withSequence(async () => {
+    if (fundingEnabled) {
+      await replayMissedFundingBoundaries();
+      await applyPendingFunding();
+    }
+    await runDailyReset();
+    return true;
+  });
+  if (ran === null) logger.debug('Daily reset sequence skipped: another worker holds the funding / reset lock');
+  return ran === true;
 }
 
-// B32: everything that must be finished BEFORE the API accepts requests after a (re)start: missed funding hours, the midnight reset and
-// the forced closes that were running when the process stopped. Safe to run on every start (every step is idempotent).
-export async function runStartupRecovery() {
-  await withJobLock('startup-recovery', async () => {
-    await dailyResetInOrder();
-    // Several steps, because a forced close needs up to three depth attempts (0 / 500 / 1000 ms) and the backstop afterwards
-    for (let i = 0; i < 4; i++) {
-      const progressed = await runForcedCloseWorker();
-      if (progressed === 0) break;
-      await new Promise((resolve) => setTimeout(resolve, 600));
-    }
-    logger.info('Startup recovery finished');
-  });
+// RK-02: a reset that is held (RESET_PENDING) is retried every few minutes, not only inside the reset hour.
+async function retryHeldResets() {
+  const held = await prisma.tradingAccount.count({ where: { status: 'ACTIVE', resetHoldSince: { not: null } } });
+  if (held > 0) await dailyResetInOrder();
 }
+
+// RK-03: forced closes that were running when the process stopped. The worker runs until every batch is COMPLETED or the deadline passes
+// (a fixed number of loop passes proves nothing). Returns the number of batches that are still open.
+const FORCED_CLOSE_RECOVERY_DEADLINE_MS = 90_000;
+async function drainForcedCloses(): Promise<number> {
+  const deadline = Date.now() + FORCED_CLOSE_RECOVERY_DEADLINE_MS;
+  for (;;) {
+    const open = await prisma.forcedCloseBatch.count({ where: { state: { not: 'COMPLETED' } } });
+    if (open === 0 || Date.now() > deadline) return open;
+    await runForcedCloseWorker();
+    await sleep(600);
+  }
+}
+
+// RK-03: every required market / risk / ledger check. Trading readiness is granted only when all of them pass.
+async function verifyRecovery() {
+  const feed = priceFeed.status();
+  const marketReferenceOk = feed.connected && priceFeed.trackedSymbols().some((symbol) => priceFeed.isFresh(symbol));
+  const funding = fundingEnabled ? await verifyFundingRecovery() : { ok: true as const };
+
+  // A forced close that is still open must belong to an account that can NOT trade (breached / closing). An ACTIVE account with an
+  // open batch is an inconsistent state: trading stays gated.
+  const openBatches = await prisma.forcedCloseBatch.findMany({ where: { state: { not: 'COMPLETED' } }, select: { accountId: true } });
+  const activeWithOpenBatch = openBatches.length === 0 ? 0 : await prisma.tradingAccount.count({ where: { id: { in: openBatches.map((b) => b.accountId) }, status: 'ACTIVE' } });
+  const forcedCloseOk = activeWithOpenBatch === 0;
+
+  const ok = marketReferenceOk && funding.ok && forcedCloseOk;
+  const reason = !marketReferenceOk ? 'MARKET_REFERENCE_MISSING' : !funding.ok ? 'FUNDING_RECOVERY_INCOMPLETE' : !forcedCloseOk ? 'FORCED_CLOSE_INCONSISTENT' : null;
+  return { ok, reason, checks: { marketReferenceOk, funding, openForcedCloseBatches: openBatches.length, activeWithOpenBatch } };
+}
+
+// One recovery attempt. Never throws: every failure becomes { ok: false, reason } and the caller retries with backoff.
+async function recoveryAttempt(): Promise<{ ok: boolean; reason: string | null }> {
+  const startedAt = Date.now();
+  try {
+    const outcome = await withJobLock(
+      'startup-recovery',
+      async () => {
+        const sequenced = await dailyResetInOrder();
+        if (!sequenced) return { ok: false, reason: 'FUNDING_RESET_SEQUENCE_BUSY' as string | null };
+        await drainForcedCloses();
+        const verdict = await verifyRecovery();
+        if (verdict.ok) await recordRecoveryCompleted({ ...verdict.checks, completedAt: new Date().toISOString() });
+        return { ok: verdict.ok, reason: verdict.reason };
+      },
+      300_000,
+    );
+    if (outcome !== null) return outcome;
+
+    // Another instance owns the lock: a skipped lock is NOT a successful recovery. Wait for that instance to record a completed run.
+    for (let waited = 0; waited < 60_000; waited += 2_000) {
+      if (await recoveryCompletedSince(startedAt)) return { ok: true, reason: null };
+      await sleep(2_000);
+    }
+    return { ok: false, reason: 'LOCK_HELD_BY_OTHER_INSTANCE' };
+  } catch (err) {
+    logger.error({ err }, 'Recovery attempt failed');
+    return { ok: false, reason: `RECOVERY_ERROR: ${err instanceof Error ? err.message : 'unknown'}` };
+  }
+}
+
+// B32 / RK-03: start-up recovery with durable readiness. The API starts listening at once (liveness, read-only routes and cancellation
+// work), while exposure-increasing routes stay gated until every recovery check passed. A failed attempt moves to DEGRADED, raises an
+// error log and is retried with controlled backoff. Safe to run on every start (every step is idempotent).
+export async function runStartupRecovery(): Promise<void> {
+  recoveryStopped = false;
+  await setReadiness('RECOVERING', 'STARTUP_RECOVERY', { instanceId: INSTANCE_ID });
+  for (let attempt = 0; !recoveryStopped; attempt++) {
+    const result = await recoveryAttempt();
+    if (result.ok) {
+      await setReadiness('READY', null, { attempts: attempt + 1 });
+      logger.info({ attempts: attempt + 1 }, 'Startup recovery finished, trading is ready');
+      return;
+    }
+    await setReadiness('DEGRADED', result.reason, { attempt: attempt + 1 });
+    logger.error({ attempt: attempt + 1, reason: result.reason }, 'STARTUP RECOVERY INCOMPLETE: trading stays gated, retrying');
+    await sleep(Math.min(30_000, 1_000 * 2 ** Math.min(attempt, 5)));
+  }
+}
+
 const tasks: cron.ScheduledTask[] = [];
 
 export function startJobs() {
@@ -178,20 +265,25 @@ export function startJobs() {
       // Funding: snapshot of the open positions exactly on every UTC hour (6-field cron: second 0)
       // A boundary that was missed earlier (restart, outage) is replayed in the same run, oldest first
       cron.schedule('0 0 * * * *', safe('funding-capture', async () => {
-        await replayMissedFundingBoundaries();
-        await captureFundingBoundary(hourStartOf(Date.now()));
+        await withSequence(async () => {
+          await replayMissedFundingBoundaries();
+          await captureFundingBoundary(hourStartOf(Date.now()));
+          return true;
+        });
       }), utc),
       // Post the funding of closed hours as soon as the official rate is published (retries until it is)
-      cron.schedule('20 * * * * *', safe('funding-apply', async () => void (await applyPendingFunding())), utc),
+      cron.schedule('20 * * * * *', safe('funding-apply', async () => void (await withSequence(async () => (await applyPendingFunding(), true)))), utc),
     );
   }
   // Catch-up: a reset that was missed while the server was down runs now (it skips accounts that already have today's reset)
-  void safe('daily-reset-catchup', dailyResetInOrder)();
+  void safe('daily-reset-catchup', async () => void (await dailyResetInOrder()))();
 
   tasks.push(
     // Every minute during the reset hour: the reset is idempotent per account and date, and an account whose closing-hour funding is
     // not booked yet is retried until it is (or 30 minutes passed)
-    cron.schedule(`* ${env.DAILY_RESET_UTC_HOUR} * * *`, safe('daily-reset', dailyResetInOrder), utc),
+    cron.schedule(`* ${env.DAILY_RESET_UTC_HOUR} * * *`, safe('daily-reset', async () => void (await dailyResetInOrder())), utc),
+    // RK-02: an account whose reset is held (RESET_PENDING) is retried outside the reset hour too
+    cron.schedule('*/5 * * * *', safe('daily-reset-hold-retry', retryHeldResets), utc),
     cron.schedule('*/5 * * * *', safe('stale-payments', checkStalePayments), utc),
     // Hedging between accounts, copy trading and latency abuse: findings become flags for staff review
     cron.schedule('2-57/5 * * * *', safe('abuse-scan', async () => void (await runAbuseScan())), utc),
@@ -203,6 +295,8 @@ export function startJobs() {
 }
 
 export function stopJobs() {
+  recoveryStopped = true;
+  stopReadinessWatcher();
   stopOrderMatcher();
   if (monitorTimer) clearInterval(monitorTimer);
   if (forcedTimer) clearInterval(forcedTimer);

@@ -66,6 +66,8 @@ export async function requestPayout(
       await tx.$queryRaw(FIRM_LOCK_ORDER(userId));
       const account = await tx.tradingAccount.findUniqueOrThrow({ where: { id: input.accountId } });
       if (account.stage !== 'FUNDED' || account.status !== 'ACTIVE') throw ApiError.unprocessable('NOT_ELIGIBLE', 'Only active funded accounts can request payouts');
+      // RK-02: no payout decision while the daily reset of this account waits for closing-hour funding
+      if (account.resetHoldSince) throw ApiError.unprocessable('RESET_PENDING', 'The daily reset of this account is still in progress, try again shortly');
 
       // Positions flat, funding settled
       const open = await tx.position.count({ where: { accountId: account.id, size: { gt: 0 } } });

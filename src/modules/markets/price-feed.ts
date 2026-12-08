@@ -1,10 +1,11 @@
 import { EventEmitter } from 'events';
 import WebSocket from 'ws';
-import { bboEnabled, delayedMarkMs, env, staleBookMs, staleMarkMs } from '../../config/env';
+import { bboEnabled, delayedMarkMs, env, markReceiptTimePolicyApproved, staleBookMs, staleMarkMs } from '../../config/env';
 import { logger } from '../../config/logger';
 import { Decimal } from '../../utils/decimal';
 import type { BookLevel, BookSnapshot } from '../trading/engine/orderbook';
 import { bestAsk, bestBid, midPrice } from '../trading/engine/orderbook';
+import { bookAgesOf, currentFeedClock, currentFeedLimits, validateSourceTime, type FreshnessStream, type RejectionReason } from './feed-freshness';
 import {
   fetchL2Book,
   fetchMetaAndAssetCtxs,
@@ -32,8 +33,9 @@ import {
 // Latency design (the "price is 2 seconds behind Hyperliquid" fix):
 //   * "bbo" channel: the top of the book is pushed on every block, much faster than the l2Book snapshots. Every bbo update patches
 //     the top of the stored L2 snapshot, so the best bid / ask / mid are as fresh as the exchange.
-//   * Source-time freshness (B01): the delivery delay of every message is tracked against the fastest recent delivery of the same
-//     stream. A message that arrived late is aged by that extra delay, a timestamp that jumps into the future is rejected.
+//   * Source-time freshness (TR-01 / TR-02): every event is validated against its ABSOLUTE exchange time (feed-freshness.ts) before it may
+//     update a trusted quote: missing, future and expired timestamps are rejected and the market becomes UNVERIFIED until a complete
+//     valid reference set (L2 + bbo + mark) arrives. The relative delivery lag (fastest recent delivery) stays as an extra diagnostic.
 //   * REST fallback marks are aged from the moment the request was SENT, never from the response time.
 //   * Nagle's algorithm and per message compression are switched off on the socket.
 //
@@ -58,6 +60,11 @@ export interface MarkInfo {
   receivedAt: number;
   // Where the value came from. Hyperliquid sends no source timestamp with the mark, so the origin is kept as evidence (B01).
   source: 'WS' | 'REST';
+  // TR-01: Hyperliquid sends no source timestamp with the mark, so this is null. It is NEVER invented from the receive time.
+  sourceTime?: number | null;
+  // SOURCE_TIME = verified exchange time. RECEIPT_POLICY = aged from receipt under the owner-approved policy (MARK_RECEIPT_TIME_POLICY_APPROVED).
+  // UNVERIFIED = no approved policy: the mark is never fresh.
+  timeBasis?: 'SOURCE_TIME' | 'RECEIPT_POLICY' | 'UNVERIFIED';
 }
 
 // One public trade, normalised. side is the side of the AGGRESSOR (taker).
@@ -288,6 +295,12 @@ class PriceFeed extends EventEmitter {
   // Time the current socket opened (stall checks wait for a grace period after it)
   private connectedAt = 0;
   private rejectedFuture = 0;
+  // TR-02: per symbol verification state. A failed validation pauses the market (UNVERIFIED) until a complete valid reference set
+  // (L2 + bbo + mark) arrived AFTER the failure.
+  private verification = new Map<string, { reason: string; since: number; awaiting: Set<FreshnessStream> }>();
+  // Rejection evidence: counters per reason and the last rejected event per symbol
+  private rejectionCounts = new Map<string, number>();
+  private lastRejection = new Map<string, { stream: FreshnessStream; reason: RejectionReason; sourceTime: number | null; receivedAt: number }>();
 
   private pingTimer: NodeJS.Timeout | null = null;
   private watchdogTimer: NodeJS.Timeout | null = null;
@@ -358,6 +371,8 @@ class PriceFeed extends EventEmitter {
     this.lagTrackers.delete(`${symbol}|l2`);
     this.lagTrackers.delete(`${symbol}|bbo`);
     this.lastResubscribeAt.delete(symbol);
+    this.verification.delete(symbol);
+    this.lastRejection.delete(symbol);
   }
 
   // Live candles on demand. Every call must be paired with one unsubscribeCandle call.
@@ -412,26 +427,30 @@ class PriceFeed extends EventEmitter {
     return this.tracked.get(symbol);
   }
 
-  // Age (ms) of the top of the book and of the L2 depth. Each is the time since receipt PLUS the extra delivery delay the message had
-  // (B01): a message that was delayed on the way is never treated as fresher than it really is.
-  bookAgesMs(symbol: string, now = Date.now()): { top: number; depth: number } | null {
+  // Age (ms) of the top of the book and of the L2 depth (TR-01). Each is the CONSERVATIVE absolute age measured from the exchange (source)
+  // time, never smaller than the receive age plus the relative delivery lag. Infinity = no verified source time = never fresh.
+  bookAgesMs(symbol: string, now = Date.now()): { top: number; depth: number; topLagMs?: number; depthLagMs?: number } | null {
     const book = this.books.get(symbol);
     if (!book) return null;
-    const top = now - book.receivedAt + (book.sourceLagMs ?? 0);
-    const depth = now - (book.l2ReceivedAt ?? book.receivedAt) + (book.l2SourceLagMs ?? book.sourceLagMs ?? 0);
-    return { top, depth };
+    return bookAgesOf(book, now, currentFeedClock());
+  }
+
+  // TR-02: true while the market waits for a complete valid reference set after a failed validation or a reconnect.
+  isUnverified(symbol: string): boolean {
+    return this.verification.has(symbol);
   }
 
   // The book is fresh when BOTH the top of the book (bbo) and the L2 depth are not older than STALE_BOOK_MS (spec: BBO / L2 <= 2 s).
   isBookFresh(symbol: string, now = Date.now()): boolean {
     const book = this.books.get(symbol);
     const ages = this.bookAgesMs(symbol, now);
-    return !!book && !!ages && ages.top <= staleBookMs && ages.depth <= staleBookMs && !!bestBid(book) && !!bestAsk(book);
+    return !this.isUnverified(symbol) && !!book && !!ages && ages.top <= staleBookMs && ages.depth <= staleBookMs && !!bestBid(book) && !!bestAsk(book);
   }
 
+  // Mark / oracle: at most STALE_MARK_MS old. Without a source timestamp the age is only valid under the approved receipt-time policy.
   isMarkFresh(symbol: string, now = Date.now()): boolean {
     const mark = this.marks.get(symbol);
-    return !!mark && now - mark.receivedAt <= staleMarkMs;
+    return !!mark && !this.isUnverified(symbol) && mark.timeBasis !== 'UNVERIFIED' && now - mark.receivedAt <= staleMarkMs;
   }
 
   // Trading is allowed only when BOTH the book and the mark price are fresh.
@@ -507,6 +526,9 @@ class PriceFeed extends EventEmitter {
       reconnects: this.reconnects,
       droppedOutOfOrder: this.droppedOutOfOrder,
       rejectedFutureTimestamps: this.rejectedFuture,
+      rejectionsByReason: Object.fromEntries(this.rejectionCounts),
+      clock: currentFeedClock(),
+      markTimeBasis: markReceiptTimePolicyApproved ? 'RECEIPT_POLICY' : 'UNVERIFIED',
       symbolResubscribes: this.resubscribes,
       bboChannel: bboEnabled,
       candleSubscriptions: [...this.candleSubs.values()].map((c) => ({ symbol: c.symbol, interval: c.interval, consumers: c.refs })),
@@ -525,6 +547,10 @@ class PriceFeed extends EventEmitter {
           l2Messages: this.l2Stats.get(symbol) ?? { received: 0, dropped: 0, restRefreshes: 0 },
           bookFresh: this.isBookFresh(symbol, now),
           markFresh: this.isMarkFresh(symbol, now),
+          verification: this.verification.has(symbol)
+            ? { state: 'UNVERIFIED', reason: this.verification.get(symbol)!.reason, sinceMs: now - this.verification.get(symbol)!.since, awaiting: [...this.verification.get(symbol)!.awaiting] }
+            : { state: 'VERIFIED' },
+          lastRejection: this.lastRejection.get(symbol) ?? null,
           feedStatus: this.feedStatus(symbol, now),
           divergencePct: this.divergencePct(symbol)?.toFixed(4) ?? null,
           bufferedTrades: this.trades.get(symbol)?.length ?? 0,
@@ -544,6 +570,35 @@ class PriceFeed extends EventEmitter {
       this.lagTrackers.set(key, t);
     }
     return t;
+  }
+
+  // TR-02: a validation failure is recorded as evidence (counter, last event) and pauses the market until a complete valid reference set arrives.
+  private rejectEvent(symbol: string, stream: FreshnessStream, reason: RejectionReason, sourceTime: number | null, now: number) {
+    this.rejectionCounts.set(reason, (this.rejectionCounts.get(reason) ?? 0) + 1);
+    if (reason === 'FUTURE_TIMESTAMP') this.rejectedFuture++;
+    this.lastRejection.set(symbol, { stream, reason, sourceTime, receivedAt: now });
+    logger.warn({ symbol, stream, reason, sourceTime, receivedAt: now }, 'Rejected market data event (source-time validation)');
+    // An out-of-order replay does not damage the stored data, every other failure puts the market in UNVERIFIED
+    if (reason === 'NON_MONOTONIC') return;
+    this.markUnverified(symbol, `${stream}:${reason}`, now);
+  }
+
+  // Starts (or restarts) the wait for a complete valid reference set: L2, bbo (when enabled) and mark must each be accepted again.
+  private markUnverified(symbol: string, reason: string, now: number) {
+    const awaiting = new Set<FreshnessStream>(['L2', 'MARK']);
+    if (bboEnabled) awaiting.add('BBO');
+    this.verification.set(symbol, { reason, since: now, awaiting });
+  }
+
+  // A valid event of one stream arrived. The market resumes when every stream it waited for was accepted after the failure.
+  private confirmStream(symbol: string, stream: FreshnessStream) {
+    const state = this.verification.get(symbol);
+    if (!state) return;
+    state.awaiting.delete(stream);
+    if (state.awaiting.size === 0) {
+      this.verification.delete(symbol);
+      logger.info({ symbol }, 'Market data verified again, trading may resume');
+    }
   }
 
   // Full L2 snapshot (websocket "l2Book" or REST). Returns false when the update was rejected
@@ -571,17 +626,21 @@ class PriceFeed extends EventEmitter {
       return false;
     }
 
-    // Source-time freshness (B01): delivery delay against the fastest recent delivery, future timestamps are rejected
-    let lagMs = 0;
-    if (exchangeTime != null) {
-      const observed = this.tracker(symbol, 'l2').observe(now, exchangeTime);
-      if (!observed.accepted) {
-        this.rejectedFuture++;
-        logger.warn({ symbol, exchangeTime, now }, 'Rejected L2 book with a timestamp from the future');
-        return false;
-      }
-      lagMs = observed.lagMs;
+    // TR-01 / TR-02: ABSOLUTE source-time validation first (missing, future, expired). A rejected event never touches a trusted quote.
+    // A REST response is validated the same way, so an old REST snapshot can never renew stale depth.
+    const verdict = validateSourceTime({ stream: 'L2', sourceTime: exchangeTime, now, clock: currentFeedClock(), limits: currentFeedLimits() });
+    if (!verdict.ok) {
+      this.rejectEvent(symbol, 'L2', verdict.reason, exchangeTime, now);
+      return false;
     }
+    // The relative delivery lag stays as an additional diagnostic (it can only make the age larger)
+    const observed = this.tracker(symbol, 'l2').observe(now, exchangeTime as number);
+    if (!observed.accepted) {
+      this.rejectEvent(symbol, 'L2', 'FUTURE_TIMESTAMP', exchangeTime, now);
+      return false;
+    }
+    const lagMs = observed.lagMs;
+    this.confirmStream(symbol, 'L2');
 
     let finalBids = bids;
     let finalAsks = asks;
@@ -638,12 +697,17 @@ class PriceFeed extends EventEmitter {
       this.droppedOutOfOrder++;
       return false;
     }
-    const observed = this.tracker(symbol, 'bbo').observe(now, exchangeTime);
-    if (!observed.accepted) {
-      this.rejectedFuture++;
-      logger.warn({ symbol, exchangeTime, now }, 'Rejected best bid / offer with a timestamp from the future');
+    const verdict = validateSourceTime({ stream: 'BBO', sourceTime: exchangeTime, now, clock: currentFeedClock(), limits: currentFeedLimits() });
+    if (!verdict.ok) {
+      this.rejectEvent(symbol, 'BBO', verdict.reason, exchangeTime, now);
       return false;
     }
+    const observed = this.tracker(symbol, 'bbo').observe(now, exchangeTime);
+    if (!observed.accepted) {
+      this.rejectEvent(symbol, 'BBO', 'FUTURE_TIMESTAMP', exchangeTime, now);
+      return false;
+    }
+    this.confirmStream(symbol, 'BBO');
     this.lastBbo.set(symbol, { bid, ask, time: exchangeTime, receivedAt: now, lagMs: observed.lagMs });
     // Without an L2 base there is nothing to patch yet
     if (!previous) return false;
@@ -699,7 +763,10 @@ class PriceFeed extends EventEmitter {
       if (mark.lte(0) || oracle.lte(0)) return false;
       // A value that is OLDER than the stored one (a slow REST answer that was requested before a websocket update) never replaces it
       const stored = this.marks.get(symbol);
-      if (stored && stored.receivedAt > now) return false;
+      if (stored && stored.receivedAt > now) {
+        this.rejectionCounts.set('NON_MONOTONIC', (this.rejectionCounts.get('NON_MONOTONIC') ?? 0) + 1);
+        return false;
+      }
       const info: MarkInfo = {
         symbol,
         mark,
@@ -711,8 +778,11 @@ class PriceFeed extends EventEmitter {
         premium: optionalDecimal(ctx.premium),
         receivedAt: now,
         source,
+        sourceTime: null,
+        timeBasis: markReceiptTimePolicyApproved ? 'RECEIPT_POLICY' : 'UNVERIFIED',
       };
       this.marks.set(symbol, info);
+      this.confirmStream(symbol, 'MARK');
       this.emit('mark', info);
       this.emitPrice(symbol);
       return true;
@@ -818,6 +888,8 @@ class PriceFeed extends EventEmitter {
       // A new connection has a new delivery delay: the old baselines and quotes must not judge it
       this.lagTrackers.clear();
       this.lastBbo.clear();
+      // TR-02: after a reconnect queued packets and stale replays are possible, so every market waits for a complete valid reference set
+      for (const symbol of this.tracked.keys()) this.markUnverified(symbol, 'RECONNECT', Date.now());
       for (const coin of this.tracked.values()) this.subscribe(coin);
       // Live candle streams that consumers still need are restored after a reconnect
       for (const sub of this.candleSubs.values()) {
@@ -882,7 +954,7 @@ class PriceFeed extends EventEmitter {
     for (const [symbol, coin] of this.tracked) {
       const book = this.books.get(symbol);
       if (!book || this.depthRefreshing.has(symbol)) continue;
-      const depthAge = now - (book.l2ReceivedAt ?? book.receivedAt) + (book.l2SourceLagMs ?? 0);
+      const depthAge = bookAgesOf(book, now, currentFeedClock()).depth;
       if (depthAge >= staleBookMs * 0.6) due.push({ symbol, coin });
       if (due.length >= 10) break;
     }

@@ -1,5 +1,6 @@
 import { prisma } from '../../config/prisma';
 import { priceFeed } from '../markets/price-feed';
+import { readinessSnapshot } from '../risk/readiness';
 
 // Used by the public /health endpoint (load balancer) and by the admin
 // "System Health" page, so every server problem is visible in one place.
@@ -13,7 +14,9 @@ export async function getHealth(detailed = false) {
   const feed = priceFeed.status();
   const status = database === 'ok' && feed.connected ? 'ok' : 'degraded';
 
-  if (!detailed) return { status, database, priceFeed: feed.connected ? 'ok' : 'down' };
+  // RK-03: liveness (status) and trading readiness are reported separately
+  const readiness = readinessSnapshot();
+  if (!detailed) return { status, database, priceFeed: feed.connected ? 'ok' : 'down', trading: readiness.state };
 
   const [pendingPayouts, needsReview, breached24h] = await Promise.all([
     prisma.payout.count({ where: { status: 'REQUESTED' } }),
@@ -25,6 +28,7 @@ export async function getHealth(detailed = false) {
     status,
     database,
     priceFeed: feed,
+    readiness,
     prices: priceFeed.allPrices().map((p) => ({
       symbol: p.symbol,
       ageMs: Date.now() - p.ts,

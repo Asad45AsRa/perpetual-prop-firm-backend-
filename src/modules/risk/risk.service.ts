@@ -1,5 +1,5 @@
 import type { AccountStatus, Prisma, RiskEventType } from '@prisma/client';
-import { env } from '../../config/env';
+import { env, fundingEnabled } from '../../config/env';
 import { logger } from '../../config/logger';
 import { prisma, type Tx } from '../../config/prisma';
 import { Decimal, toD, ZERO } from '../../utils/decimal';
@@ -535,8 +535,52 @@ export async function runForcedCloseWorker(now: Date = new Date()): Promise<numb
 // ----------------------------- daily reset -----------------------------
 
 const RESET_CHUNK = 5;
-// A reset waits at most this long for the funding of the closing hour (then it proceeds and the problem is logged)
-const FUNDING_SETTLE_WAIT_MS = 30 * 60_000;
+// RK-02: closing-hour funding that is still unresolved after this long is ESCALATED (audit + error log). It is an alert threshold only:
+// it never lets the reset finish by itself. The account stays in the RESET_PENDING hold until the funding is settled or an
+// authorised risk operator approves a documented exception (approveResetHoldException).
+const FUNDING_SETTLE_WAIT_MS = env.RESET_HOLD_ESCALATION_MS;
+
+// RK-01: why the reset of one account can not be finalised yet (null = every closing-hour condition is met).
+//  1. the boundary capture of the closing hour exists and is COMPLETE (an explicit zero-position record counts as evidence)
+//  2. no funding row of the closing hour or an older hour is unsettled for this account
+// Missing evidence holds the reset for review. A breach is never reconstructed from guessed marks.
+async function closingHourHoldReason(tx: Tx, accountId: string, boundary: Date): Promise<string | null> {
+  if (!fundingEnabled) return null;
+  const record = await tx.fundingBoundary.findUnique({ where: { hourStart: boundary }, select: { captureComplete: true } });
+  if (!record) return 'CLOSING_HOUR_CAPTURE_MISSING';
+  if (!record.captureComplete) return 'CLOSING_HOUR_CAPTURE_INCOMPLETE';
+  const unsettled = await tx.fundingPayment.count({ where: { accountId, appliedAt: null, hourStart: { lte: boundary } } });
+  return unsettled > 0 ? 'CLOSING_HOUR_FUNDING_UNSETTLED' : null;
+}
+
+// Persists the RESET_PENDING hold on the account (durable, survives a restart) and escalates once when it lasts too long.
+async function holdReset(tx: Tx, account: { id: string; resetHoldSince: Date | null; resetHoldReason: string | null; resetHoldEscalatedAt: Date | null }, boundary: Date, reason: string, now: Date) {
+  const escalate = !account.resetHoldEscalatedAt && now.getTime() - boundary.getTime() >= FUNDING_SETTLE_WAIT_MS;
+  if (!account.resetHoldSince || account.resetHoldReason !== reason || escalate) {
+    await tx.tradingAccount.update({
+      where: { id: account.id },
+      data: { resetHoldSince: account.resetHoldSince ?? now, resetHoldBoundary: boundary, resetHoldReason: reason, ...(escalate ? { resetHoldEscalatedAt: now } : {}) },
+    });
+  }
+  if (escalate) {
+    logger.error({ accountId: account.id, reason, boundary: boundary.toISOString() }, 'DAILY RESET HELD: closing-hour funding is unresolved, risk operations must review');
+    await audit({ action: 'risk.reset_hold_escalated', entity: 'TradingAccount', entityId: account.id, metadata: { reason, boundary: boundary.toISOString(), escalatedAt: now.toISOString() } });
+  }
+}
+
+// RK-02: an authorised risk operator accepts a documented exception for ONE held account (evidence is mandatory and stored in the audit log).
+// The next reset run then finalises the reset with the evidence that exists. Funding that arrives later is booked normally, nothing is erased.
+export async function approveResetHoldException(accountId: string, approvedBy: string, evidence: string, now: Date = new Date()): Promise<boolean> {
+  if (!approvedBy.trim() || evidence.trim().length < 10) return false;
+  return prisma.$transaction(async (tx) => {
+    await lockAccountRow(tx, accountId);
+    const account = await tx.tradingAccount.findUnique({ where: { id: accountId }, select: { resetHoldSince: true, resetHoldBoundary: true, resetHoldReason: true } });
+    if (!account?.resetHoldSince) return false;
+    await tx.tradingAccount.update({ where: { id: accountId }, data: { resetHoldApprovedBy: approvedBy, resetHoldApprovedAt: now } });
+    await audit({ action: 'risk.reset_hold_exception_approved', entity: 'TradingAccount', entityId: accountId, metadata: { approvedBy, evidence, reason: account.resetHoldReason, boundary: account.resetHoldBoundary?.toISOString() ?? null } });
+    return true;
+  });
+}
 
 // Realized balance of the account at a UTC boundary, rebuilt from the append-only ledger (the last entry before the boundary).
 // A late or repeated job therefore gets exactly the same value as an on-time one.
@@ -574,16 +618,20 @@ async function resetOneAccount(accountId: string, boundary: Date, now: Date): Pr
       const account = await tx.tradingAccount.findUnique({ where: { id: accountId }, include: { plan: true } });
       if (!account || account.status !== 'ACTIVE') return false;
 
-      // Midnight ordering (CE-11): 1) the funding of the closing hour is booked, 2) the PRIOR day is judged with the old day-start
-      // floor, 3) only then the new realized balance is snapshotted. A confirmed breach is never reset away.
-      // B06: the payment of the boundary hour itself (hourStart == boundary) is the closing-hour funding and must be settled too,
-      // so the comparison is "<=" (the old "<" skipped exactly-midnight rows).
-      const unsettled = await tx.fundingPayment.count({ where: { accountId, appliedAt: null, hourStart: { lte: boundary } } });
-      if (unsettled > 0 && now.getTime() - boundary.getTime() < FUNDING_SETTLE_WAIT_MS) return false;
-      if (unsettled > 0) {
-        // The wait is over: continue under the approved policy, but leave evidence that closing-hour funding was still unresolved
-        logger.error({ accountId, unsettled, boundary: boundary.toISOString() }, 'Daily reset continues with unresolved closing-hour funding');
+      // Midnight ordering (CE-11, RK-01): 1) the closing-hour capture is complete (also explicit zero positions), 2) its funding is settled,
+      // 3) the PRIOR day is judged with the OLD day-start floor, 4) only then the new realized balance is snapshotted and the day advances.
+      // RK-02: unresolved closing-hour funding NEVER lets the reset finish. The account keeps its prior-day floor in a RESET_PENDING hold
+      // (new exposure and payouts blocked, cancellation and risk-reducing orders allowed) until the funding is settled or an operator
+      // approves a documented exception for this boundary.
+      const approved = !!account.resetHoldApprovedAt && account.resetHoldBoundary?.getTime() === boundary.getTime();
+      const holdReason = approved ? null : await closingHourHoldReason(tx, accountId, boundary);
+      if (holdReason) {
+        await holdReset(tx, account, boundary, holdReason, now);
+        // The old day is still judged with the old floor and the liabilities that are already confirmed: a breach is never forgiven
+        await enforceInTx(tx, accountId);
+        return false;
       }
+      if (approved) logger.warn({ accountId, boundary: boundary.toISOString(), approvedBy: account.resetHoldApprovedBy }, 'Daily reset continues under an approved hold exception');
       await enforceInTx(tx, accountId);
       const stillActive = await tx.tradingAccount.findUniqueOrThrow({ where: { id: accountId }, select: { status: true } });
       if (stillActive.status !== 'ACTIVE') return false;
@@ -618,7 +666,18 @@ async function resetOneAccount(accountId: string, boundary: Date, now: Date): Pr
       });
       await tx.tradingAccount.update({
         where: { id: accountId },
-        data: { dayStartBalance: dayStart.toFixed(), dayStartEquity: snapshot.equity.toFixed(), lastDailyResetAt: now },
+        // The hold is cleared in the SAME transaction as the snapshot: the day advances exactly once
+        data: {
+          dayStartBalance: dayStart.toFixed(),
+          dayStartEquity: snapshot.equity.toFixed(),
+          lastDailyResetAt: now,
+          resetHoldSince: null,
+          resetHoldBoundary: null,
+          resetHoldReason: null,
+          resetHoldEscalatedAt: null,
+          resetHoldApprovedBy: null,
+          resetHoldApprovedAt: null,
+        },
       });
       return true;
     },

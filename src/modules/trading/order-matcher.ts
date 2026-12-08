@@ -119,9 +119,34 @@ export async function alertStalledProtectives(now = new Date()): Promise<number>
   return count;
 }
 
+// Markets that have working orders, cached for a few seconds so a stale market costs no query on every sweep
+let workingSymbols = new Set<string>();
+let workingSymbolsAt = 0;
+async function hasWorkingOrders(symbol: string): Promise<boolean> {
+  const now = Date.now();
+  if (now - workingSymbolsAt > 3_000) {
+    workingSymbolsAt = now;
+    try {
+      const rows = await prisma.order.findMany({
+        where: { status: { in: [...ACTIVE_STATUSES] } },
+        select: { market: { select: { symbol: true } } },
+        distinct: ['marketId'],
+      });
+      workingSymbols = new Set(rows.map((r: { market: { symbol: string } }) => r.market.symbol));
+    } catch {
+      // keep the previous set, the next sweep tries again
+    }
+  }
+  return workingSymbols.has(symbol);
+}
+
 // One sweep over the working orders of one market. Returns the number of orders that were processed.
 export async function sweepSymbol(symbol: string): Promise<number> {
-  if (!priceFeed.isFresh(symbol)) return 0;
+  if (!priceFeed.isFresh(symbol)) {
+    // Resting orders need a fresh full depth to be filled: keep it fresh for markets that have working orders
+    if (await hasWorkingOrders(symbol)) priceFeed.requestDepth(symbol);
+    return 0;
+  }
   const book = priceFeed.getBook(symbol);
   const mark = priceFeed.getMark(symbol);
   if (!book || !mark) return 0;

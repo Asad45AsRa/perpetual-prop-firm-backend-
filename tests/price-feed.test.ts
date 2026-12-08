@@ -32,7 +32,7 @@ describe('price feed freshness', () => {
 
   it('exposes mid, bid, ask, mark, oracle and funding', () => {
     const now = Date.now();
-    priceFeed.ingestBook('T2', bids, asks, 1, now);
+    priceFeed.ingestBook('T2', bids, asks, now - 20, now);
     priceFeed.ingestMark('T2', ctx, now);
     const tick = priceFeed.getPrice('T2')!;
     expect(tick.mid.toString()).toBe('89995');
@@ -46,11 +46,12 @@ describe('price feed freshness', () => {
 
 describe('price feed input protection', () => {
   it('drops a book that is older than the stored one (reconnect replay)', () => {
-    expect(priceFeed.ingestBook('T3', bids, asks, 500, 1000)).toBe(true);
-    expect(priceFeed.ingestBook('T3', [lv('1', '1')], [lv('2', '1')], 400, 2000)).toBe(false);
+    const t = Date.now();
+    expect(priceFeed.ingestBook('T3', bids, asks, t - 500, t)).toBe(true);
+    expect(priceFeed.ingestBook('T3', [lv('1', '1')], [lv('2', '1')], t - 600, t + 100)).toBe(false);
     expect(priceFeed.getBook('T3')!.bids[0].price.toString()).toBe('89990');
     // same or newer exchange time is accepted
-    expect(priceFeed.ingestBook('T3', bids, asks, 500, 3000)).toBe(true);
+    expect(priceFeed.ingestBook('T3', bids, asks, t - 500, t + 200)).toBe(true);
   });
 
   it('rejects a crossed or empty book', () => {
@@ -60,7 +61,7 @@ describe('price feed input protection', () => {
   });
 
   it('skips malformed and empty levels, and sorts best first', () => {
-    priceFeed.ingestBook('T5', [lv('89980', '0.5'), lv('abc', '1'), lv('89990', '0'), lv('89990', '0.2')], [lv('90010', '1'), lv('90000', '1')], 1);
+    priceFeed.ingestBook('T5', [lv('89980', '0.5'), lv('abc', '1'), lv('89990', '0'), lv('89990', '0.2')], [lv('90010', '1'), lv('90000', '1')], Date.now() - 20);
     const book = priceFeed.getBook('T5')!;
     expect(book.bids.map((l) => l.price.toString())).toEqual(['89990', '89980']);
     expect(book.asks.map((l) => l.price.toString())).toEqual(['90000', '90010']);
@@ -75,7 +76,7 @@ describe('price feed input protection', () => {
     const seen: string[] = [];
     const onBook = (b: { symbol: string }) => seen.push(`book:${b.symbol}`);
     priceFeed.on('book', onBook);
-    priceFeed.ingestBook('T7', bids, asks, 1);
+    priceFeed.ingestBook('T7', bids, asks, Date.now() - 20);
     priceFeed.off('book', onBook);
     expect(seen).toEqual(['book:T7']);
   });

@@ -5,6 +5,7 @@ import { prisma } from './config/prisma';
 import { runStartupRecovery, startJobs, stopJobs } from './jobs';
 import { getTrackedMarkets, syncMarkets } from './modules/markets/market.service';
 import { priceFeed } from './modules/markets/price-feed';
+import { followDurableReadiness, setReadiness } from './modules/risk/readiness';
 
 async function main() {
   await prisma.$connect();
@@ -18,19 +19,19 @@ async function main() {
   priceFeed.start(await getTrackedMarkets());
 
   const app = await buildApp();
-  // B32: recovery (missed funding hours, midnight reset, open forced closes) finishes BEFORE the server accepts requests
-  if (env.ENABLE_JOBS) {
-    try {
-      await runStartupRecovery();
-    } catch (err) {
-      logger.error({ err }, 'Startup recovery failed, continuing (the background jobs retry every step)');
-    }
-  }
+  // RK-03: the server starts as RECOVERING. Liveness, read-only routes and cancellation are available at once; exposure-increasing routes stay
+  // gated until the recovery checks passed (runStartupRecovery below). An instance without jobs follows the durable readiness state.
+  if (env.ENABLE_JOBS) await setReadiness('RECOVERING', 'STARTUP');
+  else followDurableReadiness();
   await app.listen({ port: env.PORT, host: env.HOST });
   // B34: the code itself is never written to the log, only the fact that the testing shortcut is on
   if (fixedLoginCode) logger.warn('FIXED_LOGIN_CODE is ON: sign-in codes are NOT random (testing only, never in production)');
 
-  if (env.ENABLE_JOBS) startJobs();
+  if (env.ENABLE_JOBS) {
+    startJobs();
+    // Retries with backoff until every check passed; a failure never opens exposure-increasing routes (B32 / RK-03)
+    void runStartupRecovery().catch((err) => logger.error({ err }, 'Startup recovery loop stopped unexpectedly, trading stays gated'));
+  }
 
   // Graceful shutdown so in-flight requests and transactions can finish
   const shutdown = async (signal: string) => {

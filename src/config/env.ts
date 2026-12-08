@@ -79,6 +79,19 @@ const schema = z.object({
   HYPERLIQUID_BBO_ENABLED: z.enum(['true', 'false']).default('true'),
   // Source-time freshness (B01): an exchange timestamp that jumps more than this far AHEAD of the normal feed delay is rejected as a future timestamp
   FEED_FUTURE_TOLERANCE_MS: z.coerce.number().int().min(100).default(1000),
+  // TR-01 / TR-02: trusted offset (server clock minus exchange clock, ms) and its uncertainty. The uncertainty is ADDED to every source age.
+  // Keep the server clock NTP-synchronised and measure both values before changing the defaults.
+  FEED_CLOCK_OFFSET_MS: z.coerce.number().int().default(0),
+  FEED_CLOCK_UNCERTAINTY_MS: z.coerce.number().int().min(0).default(0),
+  // Hyperliquid sends NO source timestamp with the mark / oracle context. true = the receipt time of the websocket message (or the send time of
+  // the REST request) is used as the reference-validation policy (owner approval required). false = the mark is UNVERIFIED and never fresh.
+  MARK_RECEIPT_TIME_POLICY_APPROVED: z.enum(['true', 'false']).default('true'),
+  // CL-03: first UTC hour (ISO string) that funding gap tracking must cover. Empty = the oldest known boundary / payment.
+  FUNDING_MIGRATION_BASELINE: z.string().optional(),
+  // CL-03: how many missing hours one replay run captures (a batch size, never a history cutoff)
+  FUNDING_REPLAY_BATCH_HOURS: z.coerce.number().int().min(1).max(2000).default(72),
+  // RK-02: closing-hour funding older than this raises an escalation (it never lets the reset finish by itself)
+  RESET_HOLD_ESCALATION_MS: z.coerce.number().int().min(60000).default(1800000),
   // REST fallback for the mark / oracle context: how often it may run and how old the websocket mark must be before it runs
   CTX_POLL_INTERVAL_MS: z.coerce.number().int().min(1000).default(2000),
   CTX_POLL_WHEN_OLDER_THAN_MS: z.coerce.number().int().min(500).default(2500),
@@ -132,6 +145,9 @@ export const staleMarkMs = env.STALE_MARK_MS ?? env.STALE_PRICE_MS;
 export const delayedMarkMs = Math.min(env.DELAYED_MARK_MS, staleMarkMs);
 export const fundingEnabled = env.FUNDING_ENABLED === 'true';
 export const bboEnabled = env.HYPERLIQUID_BBO_ENABLED === 'true';
+export const feedClockOffsetMs = env.FEED_CLOCK_OFFSET_MS;
+export const feedClockUncertaintyMs = env.FEED_CLOCK_UNCERTAINTY_MS;
+export const markReceiptTimePolicyApproved = env.MARK_RECEIPT_TIME_POLICY_APPROVED === 'true';
 
 // Value for Fastify's trustProxy option (B35)
 // A hop count is turned into a function (the first N proxies are trusted), the other forms are passed on as they are.
