@@ -85,7 +85,24 @@ const schema = z.object({
   FEED_CLOCK_UNCERTAINTY_MS: z.coerce.number().int().min(0).default(0),
   // Hyperliquid sends NO source timestamp with the mark / oracle context. true = the receipt time of the websocket message (or the send time of
   // the REST request) is used as the reference-validation policy (owner approval required). false = the mark is UNVERIFIED and never fresh.
-  MARK_RECEIPT_TIME_POLICY_APPROVED: z.enum(['true', 'false']).default('true'),
+  // TR-01: when the variable is NOT set the exception is OFF in staging and production (it needs explicit owner approval there) and ON only
+  // for local development and tests. Receipt age alone can never prove source age, see markReceiptTimePolicyApproved below.
+  MARK_RECEIPT_TIME_POLICY_APPROVED: z.enum(['true', 'false']).optional(),
+  // TR-01: only used under the approved receipt-time exception. A REST mark whose round trip (response time minus request send time) is longer than this
+  // is rejected, because a slow request cannot prove how old the returned economic value is.
+  MARK_RECEIPT_MAX_TRANSPORT_MS: z.coerce.number().int().min(100).default(1500),
+  // TR-01: only used under the approved receipt-time exception. Maximum allowed distance (in basis points) between the mark and the oracle of the
+  // same message, and between the mark and the book mid. Empty = the consistency check is OFF (the tolerance needs owner approval before use).
+  MARK_REFERENCE_TOLERANCE_BPS: z.coerce.number().int().min(1).optional(),
+  // RK-03: lifetime of the durable READY lease. The owner instance renews it; an expired, missing or unreadable lease denies new exposure and payouts.
+  READINESS_LEASE_TTL_MS: z.coerce.number().int().min(5_000).default(30_000),
+  READINESS_LEASE_RENEW_MS: z.coerce.number().int().min(1_000).default(10_000),
+  // CL-02: optional owner-approved authoritative historical Oracle source (HTTPS endpoint). Empty = no provider is registered and a missing
+  // historical Oracle stays PENDING (or is resolved through the dual-approved manual evidence workflow). Nothing is assumed to exist.
+  FUNDING_ORACLE_PROVIDER_URL: z.string().url().optional(),
+  FUNDING_ORACLE_PROVIDER_NAME: z.string().min(1).default('APPROVED_PROVIDER'),
+  // CL-02: owner-approved tolerance (in basis points) between a provider value and any durable observation of the same market and hour. Empty = no comparison.
+  FUNDING_ORACLE_TOLERANCE_BPS: z.coerce.number().int().min(1).optional(),
   // CL-03: first UTC hour (ISO string) that funding gap tracking must cover. Empty = the oldest known boundary / payment.
   FUNDING_MIGRATION_BASELINE: z.string().optional(),
   // CL-03: how many missing hours one replay run captures (a batch size, never a history cutoff)
@@ -147,7 +164,13 @@ export const fundingEnabled = env.FUNDING_ENABLED === 'true';
 export const bboEnabled = env.HYPERLIQUID_BBO_ENABLED === 'true';
 export const feedClockOffsetMs = env.FEED_CLOCK_OFFSET_MS;
 export const feedClockUncertaintyMs = env.FEED_CLOCK_UNCERTAINTY_MS;
-export const markReceiptTimePolicyApproved = env.MARK_RECEIPT_TIME_POLICY_APPROVED === 'true';
+// TR-01: explicit value wins; without it the receipt-time exception is OFF everywhere except local development and tests.
+export const markReceiptTimePolicyApproved =
+  env.MARK_RECEIPT_TIME_POLICY_APPROVED !== undefined ? env.MARK_RECEIPT_TIME_POLICY_APPROVED === 'true' : env.APP_ENV === 'development' || env.APP_ENV === 'test';
+export const markReceiptMaxTransportMs = env.MARK_RECEIPT_MAX_TRANSPORT_MS;
+export const markReferenceToleranceBps = env.MARK_REFERENCE_TOLERANCE_BPS;
+export const readinessLeaseTtlMs = env.READINESS_LEASE_TTL_MS;
+export const readinessLeaseRenewMs = Math.min(env.READINESS_LEASE_RENEW_MS, Math.floor(env.READINESS_LEASE_TTL_MS / 2));
 
 // Value for Fastify's trustProxy option (B35)
 // A hop count is turned into a function (the first N proxies are trusted), the other forms are passed on as they are.

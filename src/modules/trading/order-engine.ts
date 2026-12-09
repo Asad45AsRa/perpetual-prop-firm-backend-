@@ -26,7 +26,7 @@ import { maxOpeningNotional, maxQtyOf } from './engine/capacity';
 import { computeFloors, isHardBreach, type RiskFloors } from '../risk/risk-rules';
 import { rulesOf } from '../risk/account-rules';
 import { assertNoCrossAccountHedge } from '../risk/abuse-guard';
-import { isTradingReady, readinessSnapshot } from '../risk/readiness';
+import { accountRecoveryGate, durableReadinessVerdict, isTradingReady, readinessSnapshot } from '../risk/readiness';
 
 // =====================================================================
 // Transactional order engine (the only code that creates fills and moves positions).
@@ -911,6 +911,12 @@ export async function submitOrder(tx: Tx, params: OrderParams): Promise<OrderRes
   // closing-hour funding of a daily reset (RESET_PENDING hold). Cancellation and risk-reducing orders stay available.
   if (!reduceOnly && !force) {
     if (!isTradingReady()) reject('TRADING_NOT_READY', 'Trading is temporarily unavailable while the system recovers', { readiness: readinessSnapshot().state });
+    // RK-03: authoritative check at the transaction boundary. The durable READY record (generation, owner lease, expiry) must prove readiness
+    // right now; the cached flag alone is not enough. An account with unresolved funding is restricted on its own.
+    const durable = await durableReadinessVerdict(tx);
+    if (!durable.ok) reject('TRADING_NOT_READY', 'Trading is temporarily unavailable while the system recovers', { readiness: durable.reason });
+    const accountGate = await accountRecoveryGate(tx, params.accountId);
+    if (accountGate) reject('ACCOUNT_RECOVERY_PENDING', 'New positions are blocked until the funding of this account is fully resolved', { reason: accountGate });
     if (account.resetHoldSince) reject('ACCOUNT_RESET_PENDING', 'New positions are blocked until the daily reset of this account is complete', { reason: account.resetHoldReason });
   }
 
@@ -1338,6 +1344,8 @@ export async function processWorkingOrder(tx: Tx, orderId: string, ctx: WorkingC
   if (opening && (await getSetting('killSwitches')).pauseTrading) return none;
   // RK-02 / RK-03: an armed opening order waits (no fill) while recovery or the account reset hold is open; protective exits are not blocked
   if (opening && (!isTradingReady() || account.resetHoldSince)) return none;
+  // RK-03: the durable READY record and the account level funding gate are checked at the transaction boundary as well
+  if (opening && (!(await durableReadinessVerdict(tx)).ok || (await accountRecoveryGate(tx, order.accountId)))) return none;
 
   // No fills and no triggers on stale or invalid data (Mark / Oracle <= 5 s, BBO / L2 <= 2 s)
   const rawBook = priceFeed.getBook(market.symbol);

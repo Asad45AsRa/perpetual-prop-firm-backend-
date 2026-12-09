@@ -7,7 +7,7 @@ import { audit } from '../modules/audit/audit.service';
 import { syncPurchaseWithPlisio } from '../modules/payments/payments.service';
 import { applyPendingFunding, captureFundingBoundary, hourStartOf, replayMissedFundingBoundaries, verifyFundingRecovery } from '../modules/markets/funding.service';
 import { priceFeed } from '../modules/markets/price-feed';
-import { INSTANCE_ID, recordRecoveryCompleted, recoveryCompletedSince, setReadiness, stopReadinessWatcher } from '../modules/risk/readiness';
+import { INSTANCE_ID, recordRecoveryCompleted, recoveryCompletedSince, setReadiness, setReadinessLostHandler, stopReadinessWatcher } from '../modules/risk/readiness';
 import { runAbuseScan } from '../modules/risk/abuse.service';
 import { runDailyReset, runForcedCloseWorker, runRiskMonitor } from '../modules/risk/risk.service';
 import { startOrderMatcher, stopOrderMatcher } from '../modules/trading/order-matcher';
@@ -54,7 +54,7 @@ function safe(name: string, fn: () => Promise<void>) {
 
 // Compares every account balance with the sum of its ledger entries.
 // A mismatch means something changed a balance outside the ledger.
-async function reconcileLedger() {
+async function reconcileLedger(): Promise<number> {
   // B31: both reads happen in ONE REPEATABLE READ transaction, so they see the same committed state. A fill that commits between the two
   // reads can no longer produce a false mismatch (a balance and a ledger sum from different moments).
   const { accounts, sumByAccount } = await prisma.$transaction(
@@ -78,6 +78,7 @@ async function reconcileLedger() {
     }
   }
   logger.info({ accounts: accounts.length, mismatches }, 'Ledger reconciliation finished');
+  return mismatches;
 }
 
 // Re-checks payments that stayed pending (missed or delayed callbacks).
@@ -162,7 +163,10 @@ async function drainForcedCloses(): Promise<number> {
 // RK-03: every required market / risk / ledger check. Trading readiness is granted only when all of them pass.
 async function verifyRecovery() {
   const feed = priceFeed.status();
-  const marketReferenceOk = feed.connected && priceFeed.trackedSymbols().some((symbol) => priceFeed.isFresh(symbol));
+  // Every tracked market needs a fresh, verified reference set (book AND mark). One fresh symbol does not prove the others.
+  const tracked = priceFeed.trackedSymbols();
+  const staleSymbols = tracked.filter((symbol) => !priceFeed.isFresh(symbol));
+  const marketReferenceOk = feed.connected && tracked.length > 0 && staleSymbols.length === 0;
   const funding = fundingEnabled ? await verifyFundingRecovery() : { ok: true as const };
 
   // A forced close that is still open must belong to an account that can NOT trade (breached / closing). An ACTIVE account with an
@@ -171,9 +175,21 @@ async function verifyRecovery() {
   const activeWithOpenBatch = openBatches.length === 0 ? 0 : await prisma.tradingAccount.count({ where: { id: { in: openBatches.map((b) => b.accountId) }, status: 'ACTIVE' } });
   const forcedCloseOk = activeWithOpenBatch === 0;
 
-  const ok = marketReferenceOk && funding.ok && forcedCloseOk;
-  const reason = !marketReferenceOk ? 'MARKET_REFERENCE_MISSING' : !funding.ok ? 'FUNDING_RECOVERY_INCOMPLETE' : !forcedCloseOk ? 'FORCED_CLOSE_INCONSISTENT' : null;
-  return { ok, reason, checks: { marketReferenceOk, funding, openForcedCloseBatches: openBatches.length, activeWithOpenBatch } };
+  // Ledger consistency: every account balance must equal the sum of its ledger entries before exposure or payouts are allowed again
+  const ledgerMismatches = await reconcileLedger();
+  const ledgerOk = ledgerMismatches === 0;
+
+  const ok = marketReferenceOk && funding.ok && forcedCloseOk && ledgerOk;
+  const reason = !marketReferenceOk
+    ? 'MARKET_REFERENCE_MISSING'
+    : !funding.ok
+      ? 'FUNDING_RECOVERY_INCOMPLETE'
+      : !forcedCloseOk
+        ? 'FORCED_CLOSE_INCONSISTENT'
+        : !ledgerOk
+          ? 'LEDGER_INCONSISTENT'
+          : null;
+  return { ok, reason, checks: { marketReferenceOk, staleSymbols, funding, openForcedCloseBatches: openBatches.length, activeWithOpenBatch, ledgerMismatches } };
 }
 
 // One recovery attempt. Never throws: every failure becomes { ok: false, reason } and the caller retries with backoff.
@@ -207,27 +223,43 @@ async function recoveryAttempt(): Promise<{ ok: boolean; reason: string | null }
 }
 
 // B32 / RK-03: start-up recovery with durable readiness. The API starts listening at once (liveness, read-only routes and cancellation
-// work), while exposure-increasing routes stay gated until every recovery check passed. A failed attempt moves to DEGRADED, raises an
-// error log and is retried with controlled backoff. Safe to run on every start (every step is idempotent).
+// work), while exposure-increasing routes stay gated until every recovery check passed AND the READY record was durably committed.
+// A failed attempt or a failed durable write moves to DEGRADED, raises an error log and is retried with controlled backoff.
+// Safe to run on every start (every step is idempotent). Only one recovery loop runs per process.
+let recoveryRunning = false;
 export async function runStartupRecovery(): Promise<void> {
+  if (recoveryRunning) return;
+  recoveryRunning = true;
   recoveryStopped = false;
-  await setReadiness('RECOVERING', 'STARTUP_RECOVERY', { instanceId: INSTANCE_ID });
-  for (let attempt = 0; !recoveryStopped; attempt++) {
-    const result = await recoveryAttempt();
-    if (result.ok) {
-      await setReadiness('READY', null, { attempts: attempt + 1 });
-      logger.info({ attempts: attempt + 1 }, 'Startup recovery finished, trading is ready');
-      return;
+  try {
+    await setReadiness('RECOVERING', 'STARTUP_RECOVERY', { instanceId: INSTANCE_ID });
+    for (let attempt = 0; !recoveryStopped; attempt++) {
+      const result = await recoveryAttempt();
+      if (result.ok) {
+        // READY counts only after the durable READY record (generation, owner lease, expiry) was committed
+        if (await setReadiness('READY', null, { attempts: attempt + 1 })) {
+          logger.info({ attempts: attempt + 1 }, 'Startup recovery finished, trading is ready');
+          return;
+        }
+        result.reason = 'READINESS_PERSIST_FAILED';
+      }
+      await setReadiness('DEGRADED', result.reason, { attempt: attempt + 1 });
+      logger.error({ attempt: attempt + 1, reason: result.reason }, 'STARTUP RECOVERY INCOMPLETE: trading stays gated, retrying');
+      await sleep(Math.min(30_000, 1_000 * 2 ** Math.min(attempt, 5)));
     }
-    await setReadiness('DEGRADED', result.reason, { attempt: attempt + 1 });
-    logger.error({ attempt: attempt + 1, reason: result.reason }, 'STARTUP RECOVERY INCOMPLETE: trading stays gated, retrying');
-    await sleep(Math.min(30_000, 1_000 * 2 ** Math.min(attempt, 5)));
+  } finally {
+    recoveryRunning = false;
   }
 }
 
 const tasks: cron.ScheduledTask[] = [];
 
 export function startJobs() {
+  // RK-03: a READY instance that loses its lease (or whose durable record disappears) runs the recovery again
+  setReadinessLostHandler(() => {
+    if (recoveryStopped) return;
+    void runStartupRecovery().catch((err) => logger.error({ err }, 'Recovery after a lost readiness lease stopped unexpectedly, trading stays gated'));
+  });
   // Risk monitor: every 2 seconds, never overlapping with itself
   monitorTimer = setInterval(async () => {
     if (monitorRunning) return;
@@ -287,7 +319,7 @@ export function startJobs() {
     cron.schedule('*/5 * * * *', safe('stale-payments', checkStalePayments), utc),
     // Hedging between accounts, copy trading and latency abuse: findings become flags for staff review
     cron.schedule('2-57/5 * * * *', safe('abuse-scan', async () => void (await runAbuseScan())), utc),
-    cron.schedule('15 * * * *', safe('ledger-reconciliation', reconcileLedger), utc),
+    cron.schedule('15 * * * *', safe('ledger-reconciliation', async () => void (await reconcileLedger())), utc),
     cron.schedule('30 0 * * *', safe('daily-report', dailyReport), utc),
     cron.schedule('0 3 * * *', safe('token-cleanup', cleanupTokens), utc),
   );
@@ -296,6 +328,7 @@ export function startJobs() {
 
 export function stopJobs() {
   recoveryStopped = true;
+  setReadinessLostHandler(null);
   stopReadinessWatcher();
   stopOrderMatcher();
   if (monitorTimer) clearInterval(monitorTimer);

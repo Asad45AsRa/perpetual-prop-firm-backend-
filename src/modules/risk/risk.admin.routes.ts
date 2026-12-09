@@ -4,6 +4,7 @@ import { requireAccess } from '../../middleware/auth';
 import { parse } from '../../utils/validate';
 import { listAbuseFlags, resolveAbuseFlag, runAbuseScan } from './abuse.service';
 import { listBreachReviews, resolveBreachReview } from './breach-review.service';
+import { approveManualOracleReference, fundingAwaitingReference, listManualOracleProposals, proposeManualOracleReference } from '../markets/funding.service';
 
 const idParams = z.object({ id: z.string().uuid() });
 const paging = { page: z.coerce.number().int().min(1).default(1), pageSize: z.coerce.number().int().min(1).max(100).default(25) };
@@ -32,6 +33,29 @@ export async function adminRiskRoutes(app: FastifyInstance) {
 
   // Runs all detectors now (they also run every 5 minutes)
   app.post('/abuse-scan', { preHandler: requireAccess('risk', 'manage', 'risk.review') }, async () => runAbuseScan());
+
+  // ---- CL-02: funding rows that wait for a verified historical Oracle, and the dual-approved manual evidence workflow ----
+  app.get('/funding-oracle/pending', { preHandler: requireAccess('risk') }, async () => fundingAwaitingReference(200));
+  app.get('/funding-oracle/proposals', { preHandler: requireAccess('risk') }, async () => listManualOracleProposals(100));
+  app.post('/funding-oracle/proposals', { preHandler: requireAccess('risk', 'manage', 'risk.review') }, async (req) => {
+    const body = parse(
+      z.object({
+        marketId: z.string().uuid(),
+        hourStart: z.coerce.date(),
+        price: z.string().regex(/^\d+(\.\d+)?$/),
+        evidenceNote: z.string().trim().min(10).max(4000),
+        evidenceUrl: z.string().url().optional(),
+        evidenceSha256: z.string().regex(/^[0-9a-fA-F]{64}$/).optional(),
+      }),
+      req.body,
+    );
+    return proposeManualOracleReference({ ...body, proposedBy: req.user!.id });
+  });
+  // A DIFFERENT administrator must approve (dual approval). Only the approval makes the value usable.
+  app.post('/funding-oracle/proposals/:id/approve', { preHandler: requireAccess('risk', 'manage', 'risk.review') }, async (req) => {
+    const { id } = parse(idParams, req.params);
+    return approveManualOracleReference(id, req.user!.id);
+  });
 
   // ---- Technical breach reviews (72 hour window) ----
   app.get('/breach-reviews', { preHandler: requireAccess('risk') }, async (req) => {

@@ -3,6 +3,8 @@ import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { prisma } from '../../config/prisma';
 import { Decimal, toD } from '../../utils/decimal';
+import { audit } from '../audit/audit.service';
+import { ACCOUNT_FUNDING_GATE_AFTER_MS } from '../risk/readiness';
 import { evaluateAccount } from '../risk/risk.service';
 import { postLedgerEntry } from '../ledger/ledger.service';
 import { fundingCashflow } from '../trading/engine/calculations';
@@ -67,18 +69,65 @@ const WATERMARK_ID = 'global';
 // ----------------------------- CL-02: Oracle observations -----------------------------
 
 // Optional authoritative historical Oracle source. Hyperliquid offers no historical Oracle query, so none is registered by default
-// and historical availability is NOT assumed. An owner-approved provider can be registered at start-up.
-export type HistoricalOracleProvider = (args: { marketId: string; symbol: string; hlKey: string; hourStart: Date }) => Promise<{ price: string; sourceTime: number; source: string; provenance?: unknown } | null>;
+// and historical availability is NOT assumed. An owner-approved provider can be registered at start-up (registerHistoricalOracleProvider,
+// or the FUNDING_ORACLE_PROVIDER_URL adapter below). CL-02: the answer must echo the exact instrument and the economic boundary it belongs to,
+// carry a source time, a positive finite price and raw provenance evidence, otherwise it is rejected.
+export type HistoricalOracleProvider = (args: { marketId: string; symbol: string; hlKey: string; hourStart: Date }) => Promise<{
+  price: string;
+  sourceTime: number;
+  source: string;
+  // Exact instrument (Hyperliquid coin key or symbol) and the boundary (ms) the value is for
+  instrument: string;
+  economicTime: number;
+  // Raw evidence of the provider (response body, request id, signature ...). Required: a value without provenance is not accepted.
+  provenance: unknown;
+} | null>;
 let historicalOracleProvider: HistoricalOracleProvider | null = null;
 export function registerHistoricalOracleProvider(provider: HistoricalOracleProvider | null) {
   historicalOracleProvider = provider;
 }
+
+// Owner-approved HTTPS adapter (only when FUNDING_ORACLE_PROVIDER_URL is set). Contract: GET <url>?instrument=<hlKey>&time=<boundary ms>
+// answers JSON { price, sourceTime, instrument, economicTime, source?, ...raw evidence }. Nothing is registered when the variable is empty.
+function registerConfiguredHistoricalOracleProvider() {
+  const url = env.FUNDING_ORACLE_PROVIDER_URL;
+  if (!url) return;
+  if (!url.startsWith('https://')) {
+    logger.error({ url }, 'FUNDING_ORACLE_PROVIDER_URL must be an https URL, no historical Oracle provider was registered');
+    return;
+  }
+  registerHistoricalOracleProvider(async ({ hlKey, hourStart }) => {
+    const target = new URL(url);
+    target.searchParams.set('instrument', hlKey);
+    target.searchParams.set('time', String(hourStart.getTime()));
+    const res = await fetch(target, { signal: AbortSignal.timeout(env.HYPERLIQUID_TIMEOUT_MS) });
+    if (!res.ok) throw new Error(`Historical Oracle provider answered HTTP ${res.status}`);
+    const body = (await res.json()) as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object') return null;
+    return {
+      price: String(body.price ?? ''),
+      sourceTime: Number(body.sourceTime),
+      source: typeof body.source === 'string' && body.source ? body.source : env.FUNDING_ORACLE_PROVIDER_NAME,
+      instrument: String(body.instrument ?? ''),
+      economicTime: Number(body.economicTime),
+      provenance: { providerUrl: url, requestedInstrument: hlKey, requestedTime: hourStart.toISOString(), raw: body },
+    };
+  });
+  logger.info({ provider: env.FUNDING_ORACLE_PROVIDER_NAME }, 'Historical Oracle provider registered');
+}
+registerConfiguredHistoricalOracleProvider();
+
+// Basis point distance of two prices (null when the base is not positive)
+const bpsApart = (a: Decimal, b: Decimal): Decimal | null => (b.gt(0) ? a.minus(b).abs().div(b).mul(10_000) : null);
 
 const oracleHash = (marketId: string, economicTime: Date, price: Decimal, source: string, receivedAt: Date): string =>
   createHash('sha256').update([marketId, economicTime.toISOString(), price.toFixed(), source, receivedAt.toISOString()].join('|')).digest('hex');
 
 // Higher priority first: an approved external historical reference, then the live websocket value, then the REST value
 const sourceRank = (source: string): number => (source.startsWith('EXTERNAL:') ? 0 : source === 'WS_MARK' ? 1 : 2);
+// CL-02: a manual PROPOSAL is evidence only. It becomes usable solely through the dual-approved EXTERNAL:MANUAL_DUAL_APPROVED observation.
+const MANUAL_PROPOSAL_SOURCE = 'MANUAL_PROPOSAL';
+const MANUAL_APPROVED_SOURCE = 'EXTERNAL:MANUAL_DUAL_APPROVED';
 
 async function saveOracleObservations(
   entries: Array<{ marketId: string; economicTime: Date; price: Decimal; source: string; sourceTime: Date | null; receivedAt: Date; provenance: unknown }>,
@@ -107,6 +156,17 @@ interface PendingRowRef {
   market: { id: string; hlKey: string; symbol: string };
 }
 
+// CL-02: why a row is still pending, kept as durable audit evidence (the row itself stays pending, nothing is guessed or booked as zero).
+// Rows are retried with backoff, so this is written at most once per retry.
+async function recordPendingReason(row: PendingRowRef, why: string): Promise<void> {
+  await audit({
+    action: 'funding.reference_pending',
+    entity: 'FundingPayment',
+    entityId: row.id,
+    metadata: { reason: why, accountId: row.accountId, marketId: row.marketId, symbol: row.market.symbol, hourStart: row.hourStart.toISOString(), checkedAt: new Date().toISOString() },
+  }).catch((err) => logger.warn({ err, paymentId: row.id }, 'Could not record the pending reason'));
+}
+
 // Fills the missing Oracle of one pending row from DURABLE evidence only. The observation must belong to the same market and the same
 // boundary hour and must pass its integrity hash. The value is written once (only while the row has no Oracle) under the account lock.
 async function hydrateOracle(row: PendingRowRef): Promise<Decimal | null> {
@@ -117,6 +177,7 @@ async function hydrateOracle(row: PendingRowRef): Promise<Decimal | null> {
         o.marketId === row.marketId &&
         o.economicTime.getTime() === row.hourStart.getTime() &&
         toD(o.oraclePrice).gt(0) &&
+        o.source !== MANUAL_PROPOSAL_SOURCE &&
         o.integrityHash === oracleHash(o.marketId, o.economicTime, toD(o.oraclePrice), o.source, o.receivedAt),
     );
     if (valid.length < observations.length) logger.error({ paymentId: row.id, rejected: observations.length - valid.length }, 'Oracle observation failed its integrity or reference check and was ignored');
@@ -127,19 +188,49 @@ async function hydrateOracle(row: PendingRowRef): Promise<Decimal | null> {
   if (!best && historicalOracleProvider) {
     try {
       const external = await historicalOracleProvider({ marketId: row.marketId, symbol: row.market.symbol, hlKey: row.market.hlKey, hourStart: row.hourStart });
-      const price = external ? new Decimal(external.price) : null;
-      // Validate time, market and value of the external reference before it can be used
-      if (external && price && price.isFinite() && price.gt(0) && Math.abs(external.sourceTime - row.hourStart.getTime()) <= ORACLE_REFERENCE_WINDOW_MS) {
-        await saveOracleObservations([
-          { marketId: row.marketId, economicTime: row.hourStart, price, source: `EXTERNAL:${external.source}`, sourceTime: new Date(external.sourceTime), receivedAt: new Date(), provenance: external.provenance ?? null },
-        ]);
-        best = await load();
-      } else if (external) {
-        logger.error({ paymentId: row.id, symbol: row.market.symbol, hourStart: row.hourStart.toISOString() }, 'External historical Oracle reference rejected (wrong time or value)');
+      if (!external) {
+        await recordPendingReason(row, 'NO_PROVIDER_VALUE');
+      } else {
+        const price = new Decimal(external.price);
+        // Validate instrument, boundary, source time, value, provenance and tolerance before the reference can be used
+        const problems: string[] = [];
+        if (external.instrument !== row.market.hlKey && external.instrument !== row.market.symbol) problems.push('WRONG_INSTRUMENT');
+        if (external.economicTime !== row.hourStart.getTime()) problems.push('WRONG_BOUNDARY');
+        if (!Number.isFinite(external.sourceTime) || Math.abs(external.sourceTime - row.hourStart.getTime()) > ORACLE_REFERENCE_WINDOW_MS) problems.push('SOURCE_TIME_OUTSIDE_WINDOW');
+        if (!price.isFinite() || price.lte(0)) problems.push('INVALID_PRICE');
+        if (!external.source || !external.provenance || typeof external.provenance !== 'object') problems.push('MISSING_PROVENANCE');
+        if (env.FUNDING_ORACLE_TOLERANCE_BPS != null && problems.length === 0) {
+          const others = await prisma.fundingOracleObservation.findMany({ where: { marketId: row.marketId, economicTime: row.hourStart, NOT: { source: MANUAL_PROPOSAL_SOURCE } } });
+          for (const o of others) {
+            const apart = bpsApart(price, toD(o.oraclePrice));
+            if (apart && apart.gt(env.FUNDING_ORACLE_TOLERANCE_BPS)) problems.push('OUTSIDE_APPROVED_TOLERANCE');
+          }
+        }
+        if (problems.length > 0) {
+          logger.error({ paymentId: row.id, symbol: row.market.symbol, hourStart: row.hourStart.toISOString(), problems }, 'External historical Oracle reference rejected');
+          await recordPendingReason(row, `PROVIDER_REFERENCE_REJECTED:${problems.join(',')}`);
+        } else {
+          // Raw evidence is preserved; the observation identity is immutable (unique per market, boundary and source, createMany skips duplicates)
+          await saveOracleObservations([
+            {
+              marketId: row.marketId,
+              economicTime: row.hourStart,
+              price,
+              source: `EXTERNAL:${external.source}`,
+              sourceTime: new Date(external.sourceTime),
+              receivedAt: new Date(),
+              provenance: { kind: 'PROVIDER', validatedAt: new Date().toISOString(), evidence: external.provenance },
+            },
+          ]);
+          best = await load();
+        }
       }
     } catch (err) {
       logger.warn({ err, paymentId: row.id }, 'Historical Oracle provider failed');
+      await recordPendingReason(row, 'PROVIDER_ERROR');
     }
+  } else if (!best) {
+    await recordPendingReason(row, 'NO_VERIFIED_ORACLE_AND_NO_PROVIDER');
   }
   if (!best) return null;
 
@@ -452,7 +543,9 @@ export async function fundingAwaitingReference(limit = 100) {
     orderBy: { hourStart: 'asc' },
     take: limit,
     select: { id: true, accountId: true, marketId: true, hourStart: true, rate: true, oraclePrice: true, referenceAttempts: true, nextAttemptAt: true },
-  });
+  }).then((rows) =>
+    rows.map((r) => ({ ...r, pendingReason: r.rate == null && r.oraclePrice == null ? 'RATE_AND_ORACLE_MISSING' : r.rate == null ? 'RATE_MISSING' : 'ORACLE_MISSING' })),
+  );
 }
 
 // CL-03: alert inputs: size of the unresolved backlog and the age of its oldest hour.
@@ -465,15 +558,99 @@ export async function fundingBacklogStatus(nowMs = Date.now()) {
   return { size, oldestHour: oldest?.hourStart ?? null, oldestAgeMs: oldest ? nowMs - oldest.hourStart.getTime() : null };
 }
 
-// RK-03: funding part of the start-up recovery gate. Ready only when no hour is missing or incomplete and no confirmed liability waits to be booked.
+// RK-03: funding part of the start-up recovery gate. Ready only when no hour is missing or incomplete, no confirmed liability waits to be booked
+// and no unresolved rate / Oracle backlog exists that is not yet isolated by the account level gate. Unresolved rows older than
+// ACCOUNT_FUNDING_GATE_AFTER_MS restrict their own account (accountRecoveryGate: no new exposure, no payout); younger unresolved rows are still inside the
+// normal rate publication window, so recovery waits for them. A pending obligation is never cleared to reach READY.
 export async function verifyFundingRecovery(nowMs = Date.now()) {
-  const [missing, incomplete, confirmedUnbooked, backlog] = await Promise.all([
+  const [missing, incomplete, confirmedUnbooked, backlog, ungatedUnresolved] = await Promise.all([
     missingBoundaryHours(nowMs),
     prisma.fundingBoundary.count({ where: { captureComplete: false } }),
     prisma.fundingPayment.count({ where: { appliedAt: null, rate: { not: null }, amount: { not: null }, hourStart: { lte: new Date(nowMs - 5_000) } } }),
     fundingBacklogStatus(nowMs),
+    prisma.fundingPayment.count({ where: { appliedAt: null, OR: [{ rate: null }, { oraclePrice: null }], hourStart: { gt: new Date(nowMs - ACCOUNT_FUNDING_GATE_AFTER_MS) } } }),
   ]);
-  return { ok: missing.length === 0 && incomplete === 0 && confirmedUnbooked === 0, missingHours: missing.length, incompleteHours: incomplete, confirmedUnbooked, backlog };
+  const backlogIsolated = ungatedUnresolved === 0;
+  return {
+    ok: missing.length === 0 && incomplete === 0 && confirmedUnbooked === 0 && backlogIsolated,
+    missingHours: missing.length,
+    incompleteHours: incomplete,
+    confirmedUnbooked,
+    unresolvedBacklog: backlog.size,
+    unresolvedWithoutAccountGate: ungatedUnresolved,
+    backlog,
+  };
+}
+
+// ----------------------------- CL-02: manual evidence workflow (dual approval) -----------------------------
+// Used only when no verified Oracle exists and no approved provider can supply one. A proposal carries independently verifiable evidence;
+// a DIFFERENT administrator must approve it. Only the approval creates a usable observation (source EXTERNAL:MANUAL_DUAL_APPROVED), which the normal
+// hydration then applies once under the account lock. A guessed or current price is never accepted: the market-hour must have an unresolved row.
+export async function proposeManualOracleReference(input: { marketId: string; hourStart: Date; price: string; evidenceNote: string; evidenceUrl?: string; evidenceSha256?: string; proposedBy: string }) {
+  const price = new Decimal(input.price);
+  if (!price.isFinite() || price.lte(0)) throw new Error('INVALID_PRICE');
+  if (input.hourStart.getTime() % HOUR_MS !== 0 || input.hourStart.getTime() > Date.now() - HOUR_MS) throw new Error('INVALID_BOUNDARY');
+  if (input.evidenceNote.trim().length < 10 || (!input.evidenceUrl && !input.evidenceSha256)) throw new Error('EVIDENCE_REQUIRED');
+  const pending = await prisma.fundingPayment.count({ where: { marketId: input.marketId, hourStart: input.hourStart, appliedAt: null, oraclePrice: null } });
+  if (pending === 0) throw new Error('NOTHING_PENDING_FOR_THIS_MARKET_HOUR');
+
+  const receivedAt = new Date();
+  await prisma.fundingOracleObservation.createMany({
+    data: [
+      {
+        marketId: input.marketId,
+        economicTime: input.hourStart,
+        oraclePrice: price.toFixed(),
+        source: MANUAL_PROPOSAL_SOURCE,
+        sourceTime: null,
+        receivedAt,
+        provenance: { kind: 'MANUAL_PROPOSAL', status: 'PROPOSED', proposedBy: input.proposedBy, evidenceNote: input.evidenceNote, evidenceUrl: input.evidenceUrl ?? null, evidenceSha256: input.evidenceSha256 ?? null } as never,
+        integrityHash: oracleHash(input.marketId, input.hourStart, price, MANUAL_PROPOSAL_SOURCE, receivedAt),
+      },
+    ],
+    skipDuplicates: true,
+  });
+  const proposal = await prisma.fundingOracleObservation.findFirstOrThrow({ where: { marketId: input.marketId, economicTime: input.hourStart, source: MANUAL_PROPOSAL_SOURCE } });
+  await audit({ actorId: input.proposedBy, action: 'funding.oracle_manual_proposed', entity: 'FundingOracleObservation', entityId: proposal.id, metadata: { marketId: input.marketId, hourStart: input.hourStart.toISOString(), price: price.toFixed(), evidenceUrl: input.evidenceUrl ?? null, evidenceSha256: input.evidenceSha256 ?? null } });
+  return proposal;
+}
+
+export async function approveManualOracleReference(proposalId: string, approvedBy: string) {
+  const proposal = await prisma.fundingOracleObservation.findUnique({ where: { id: proposalId } });
+  if (!proposal || proposal.source !== MANUAL_PROPOSAL_SOURCE) throw new Error('PROPOSAL_NOT_FOUND');
+  const evidence = (proposal.provenance ?? {}) as Record<string, unknown>;
+  if (evidence.status !== 'PROPOSED') throw new Error('PROPOSAL_NOT_OPEN');
+  // Dual approval: the approver must be a different person than the proposer
+  if (evidence.proposedBy === approvedBy) throw new Error('DUAL_APPROVAL_REQUIRES_A_DIFFERENT_ADMIN');
+  const price = toD(proposal.oraclePrice);
+  if (proposal.integrityHash !== oracleHash(proposal.marketId, proposal.economicTime, price, proposal.source, proposal.receivedAt)) throw new Error('PROPOSAL_INTEGRITY_FAILED');
+
+  const approvedAt = new Date();
+  await prisma.$transaction(async (tx) => {
+    await tx.fundingOracleObservation.createMany({
+      data: [
+        {
+          marketId: proposal.marketId,
+          economicTime: proposal.economicTime,
+          oraclePrice: price.toFixed(),
+          source: MANUAL_APPROVED_SOURCE,
+          sourceTime: proposal.economicTime,
+          receivedAt: approvedAt,
+          provenance: { kind: 'MANUAL_DUAL_APPROVED', proposalId, proposedBy: evidence.proposedBy, approvedBy, evidenceNote: evidence.evidenceNote, evidenceUrl: evidence.evidenceUrl ?? null, evidenceSha256: evidence.evidenceSha256 ?? null } as never,
+          integrityHash: oracleHash(proposal.marketId, proposal.economicTime, price, MANUAL_APPROVED_SOURCE, approvedAt),
+        },
+      ],
+      skipDuplicates: true,
+    });
+    await tx.fundingOracleObservation.update({ where: { id: proposalId }, data: { provenance: { ...evidence, status: 'APPROVED', approvedBy, approvedAt: approvedAt.toISOString() } as never } });
+    await audit({ actorId: approvedBy, action: 'funding.oracle_manual_approved', entity: 'FundingOracleObservation', entityId: proposalId, metadata: { marketId: proposal.marketId, hourStart: proposal.economicTime.toISOString(), price: price.toFixed(), proposedBy: String(evidence.proposedBy ?? '') } }, tx);
+  });
+  // The pending rows of this market-hour take the approved value in the next funding-apply run (hydrateOracle, once, under the account lock)
+  return { proposalId, status: 'APPROVED' as const };
+}
+
+export async function listManualOracleProposals(limit = 50) {
+  return prisma.fundingOracleObservation.findMany({ where: { source: MANUAL_PROPOSAL_SOURCE }, orderBy: { createdAt: 'desc' }, take: limit });
 }
 
 // ----------------------------- rates and settlement -----------------------------

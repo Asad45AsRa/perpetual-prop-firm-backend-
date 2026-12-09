@@ -91,7 +91,9 @@ export async function startForcedClose(tx: Tx, accountId: string, kind: ForcedCl
 
 // Live reference inputs of one market for the backstop decision (ages in ms, null = no data).
 function referenceInputs(symbol: string) {
-  const mark = priceFeed.getMark(symbol);
+  // TR-01: an UNVERIFIED mark (no source time and no approved receipt-time policy) is never a reference for a backstop decision
+  const rawMark = priceFeed.getMark(symbol);
+  const mark = rawMark && rawMark.timeBasis !== 'UNVERIFIED' ? rawMark : undefined;
   const book = priceFeed.getBook(symbol);
   const bid = book ? bestBid(book) : null;
   const ask = book ? bestAsk(book) : null;
@@ -101,9 +103,9 @@ function referenceInputs(symbol: string) {
   const ages = priceFeed.bookAgesMs(symbol, now);
   return {
     mark: mark?.mark ?? null,
-    markAgeMs: mark ? now - mark.receivedAt : null,
+    markAgeMs: mark ? priceFeed.markAgeMs(symbol, now) : null,
     oracle: mark?.oracle ?? null,
-    oracleAgeMs: mark ? now - mark.receivedAt : null,
+    oracleAgeMs: mark ? priceFeed.markAgeMs(symbol, now) : null,
     mid: bid && ask ? bid.plus(ask).div(2) : null,
     midAgeMs: ages ? Math.max(ages.top, ages.depth) : null,
   };

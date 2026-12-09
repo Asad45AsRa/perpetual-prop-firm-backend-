@@ -9,6 +9,7 @@ import { audit } from '../audit/audit.service';
 import { postLedgerEntry } from '../ledger/ledger.service';
 import { evaluateAccount, eligibleNetOf, rebaseDailyFloorForPayout } from '../risk/risk.service';
 import { recordAccountEvent } from '../trading/account-events';
+import { accountRecoveryGate, durableReadinessVerdict } from '../risk/readiness';
 import { verifyUsdcTransfer } from './chain-verify';
 import { getSetting } from '../settings/settings.service';
 
@@ -66,6 +67,10 @@ export async function requestPayout(
       await tx.$queryRaw(FIRM_LOCK_ORDER(userId));
       const account = await tx.tradingAccount.findUniqueOrThrow({ where: { id: input.accountId } });
       if (account.stage !== 'FUNDED' || account.status !== 'ACTIVE') throw ApiError.unprocessable('NOT_ELIGIBLE', 'Only active funded accounts can request payouts');
+      // RK-03: fail closed. A payout needs the durable READY record (generation, owner lease, expiry) and an account without unresolved funding
+      const durable = await durableReadinessVerdict(tx);
+      if (!durable.ok) throw ApiError.unprocessable('PAYOUTS_NOT_READY', 'Payouts are temporarily unavailable while the system recovers');
+      if (await accountRecoveryGate(tx, account.id)) throw ApiError.unprocessable('FUNDING_UNSETTLED', 'Funding is still being settled, try again shortly');
       // RK-02: no payout decision while the daily reset of this account waits for closing-hour funding
       if (account.resetHoldSince) throw ApiError.unprocessable('RESET_PENDING', 'The daily reset of this account is still in progress, try again shortly');
 
@@ -190,6 +195,9 @@ export async function approvePayout(id: string, adminId: string) {
   if (payout.status !== 'REQUESTED') throw ApiError.conflict('Only requested payouts can be approved');
 
   await prisma.$transaction(async (tx) => {
+    // RK-03: approval is a payout decision too: the durable readiness and the account funding state must prove a safe system
+    if (!(await durableReadinessVerdict(tx)).ok) throw ApiError.unprocessable('PAYOUTS_NOT_READY', 'Payouts are temporarily unavailable while the system recovers');
+    if (await accountRecoveryGate(tx, payout.accountId)) throw ApiError.unprocessable('FUNDING_UNSETTLED', 'Funding of this account is not fully resolved');
     await tx.payout.update({
       where: { id },
       data: { status: 'APPROVED', reviewedById: adminId, reviewedAt: new Date() },

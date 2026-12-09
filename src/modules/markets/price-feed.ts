@@ -1,11 +1,11 @@
 import { EventEmitter } from 'events';
 import WebSocket from 'ws';
-import { bboEnabled, delayedMarkMs, env, markReceiptTimePolicyApproved, staleBookMs, staleMarkMs } from '../../config/env';
+import { bboEnabled, delayedMarkMs, env, markReceiptMaxTransportMs, markReceiptTimePolicyApproved, markReferenceToleranceBps, staleBookMs, staleMarkMs } from '../../config/env';
 import { logger } from '../../config/logger';
 import { Decimal } from '../../utils/decimal';
 import type { BookLevel, BookSnapshot } from '../trading/engine/orderbook';
 import { bestAsk, bestBid, midPrice } from '../trading/engine/orderbook';
-import { bookAgesOf, currentFeedClock, currentFeedLimits, validateSourceTime, type FreshnessStream, type RejectionReason } from './feed-freshness';
+import { absoluteSourceAgeMs, bookAgesOf, currentFeedClock, currentFeedLimits, validateSourceTime, type FreshnessStream, type RejectionReason } from './feed-freshness';
 import {
   fetchL2Book,
   fetchMetaAndAssetCtxs,
@@ -453,10 +453,31 @@ class PriceFeed extends EventEmitter {
     return !this.isUnverified(symbol) && !!book && !!ages && ages.top <= staleBookMs && ages.depth <= staleBookMs && !!bestBid(book) && !!bestAsk(book);
   }
 
-  // Mark / oracle: at most STALE_MARK_MS old. Without a source timestamp the age is only valid under the approved receipt-time policy.
+  // TR-01: Mark / oracle freshness, evaluated at DECISION time (the age is never frozen at receipt).
+  //  * SOURCE_TIME: the age is measured from the verified exchange timestamp (plus the clock uncertainty) and may not exceed STALE_MARK_MS.
+  //  * RECEIPT_POLICY (only under the owner-approved exception): the age is measured from receipt, and the value is trusted only while the
+  //    websocket connection is healthy and the value arrived after the latest (re)connect, and (when the owner approved a tolerance) while the
+  //    mark stays consistent with the current book mid.
+  //  * UNVERIFIED: never fresh. A source time is never invented from the receive time.
   isMarkFresh(symbol: string, now = Date.now()): boolean {
     const mark = this.marks.get(symbol);
-    return !!mark && !this.isUnverified(symbol) && mark.timeBasis !== 'UNVERIFIED' && now - mark.receivedAt <= staleMarkMs;
+    if (!mark || this.isUnverified(symbol) || mark.timeBasis === 'UNVERIFIED' || mark.timeBasis == null) return false;
+    const clock = currentFeedClock();
+    if (mark.timeBasis === 'SOURCE_TIME') {
+      return mark.sourceTime != null && absoluteSourceAgeMs(now, mark.sourceTime, clock) <= staleMarkMs && now - mark.receivedAt <= staleMarkMs;
+    }
+    // RECEIPT_POLICY
+    if (!markReceiptTimePolicyApproved) return false;
+    if (now - mark.receivedAt + clock.uncertaintyMs > staleMarkMs) return false;
+    // Healthy current connection and post-reconnect confirmation (only enforced once a socket has been opened at least once)
+    if (mark.source === 'WS' && this.connectedAt > 0 && (this.ws?.readyState !== WebSocket.OPEN || mark.receivedAt < this.connectedAt)) return false;
+    // Inconsistent reference detection against the live book (owner-approved tolerance only)
+    if (markReferenceToleranceBps != null) {
+      const book = this.books.get(symbol);
+      const mid = book ? midPrice(book) : null;
+      if (mid && mark.mark.gt(0) && mid.minus(mark.mark).abs().div(mark.mark).mul(10_000).gt(markReferenceToleranceBps)) return false;
+    }
+    return true;
   }
 
   // Trading is allowed only when BOTH the book and the mark price are fresh.
@@ -467,7 +488,9 @@ class PriceFeed extends EventEmitter {
   // Age of the newest mark price in milliseconds (null = no mark received yet).
   markAgeMs(symbol: string, now = Date.now()): number | null {
     const mark = this.marks.get(symbol);
-    return mark ? now - mark.receivedAt : null;
+    if (!mark) return null;
+    // TR-01: with a verified source time the age is the absolute source age, otherwise the receipt age
+    return mark.timeBasis === 'SOURCE_TIME' && mark.sourceTime != null ? absoluteSourceAgeMs(now, mark.sourceTime, currentFeedClock()) : now - mark.receivedAt;
   }
 
   // LIVE: healthy. DELAYED: mark older than DELAYED_MARK_MS (warning only). PAUSED: book or mark too old, trading is blocked.
@@ -535,6 +558,8 @@ class PriceFeed extends EventEmitter {
       rejectionsByReason: Object.fromEntries(this.rejectionCounts),
       clock: currentFeedClock(),
       markTimeBasis: markReceiptTimePolicyApproved ? 'RECEIPT_POLICY' : 'UNVERIFIED',
+      markReceiptPolicyApproved: markReceiptTimePolicyApproved,
+      markUncertaintyMs: currentFeedClock().uncertaintyMs,
       symbolResubscribes: this.resubscribes,
       bboChannel: bboEnabled,
       candleSubscriptions: [...this.candleSubs.values()].map((c) => ({ symbol: c.symbol, interval: c.interval, consumers: c.refs })),
@@ -548,8 +573,10 @@ class PriceFeed extends EventEmitter {
           // Effective ages used for freshness (receive age + extra delivery delay)
           topOfBookAgeMs: this.bookAgesMs(symbol, now)?.top ?? null,
           l2DepthAgeMs: this.bookAgesMs(symbol, now)?.depth ?? null,
-          markAgeMs: mark ? now - mark.receivedAt : null,
+          markAgeMs: this.markAgeMs(symbol, now),
           markSource: mark?.source ?? null,
+          markTimeBasis: mark?.timeBasis ?? null,
+          markSourceTime: mark?.sourceTime ?? null,
           l2Messages: this.l2Stats.get(symbol) ?? { received: 0, dropped: 0, restRefreshes: 0 },
           bookFresh: this.isBookFresh(symbol, now),
           markFresh: this.isMarkFresh(symbol, now),
@@ -745,7 +772,7 @@ class PriceFeed extends EventEmitter {
   // an unverified reference must never size the liquidity cap, without a sample the cap is simply unavailable.
   private sampleDepth(symbol: string, book: BookSnapshot, now: number) {
     const markInfo = this.marks.get(symbol);
-    if (!markInfo || now - markInfo.receivedAt > staleMarkMs) return;
+    if (!markInfo || !this.isMarkFresh(symbol, now)) return;
     const list = this.depthSamples.get(symbol) ?? [];
     const last = list[list.length - 1];
     if (last && now - last.at < DEPTH_SAMPLE_MIN_GAP_MS) return;
@@ -757,22 +784,62 @@ class PriceFeed extends EventEmitter {
     this.depthSamples.set(symbol, list);
   }
 
+  // TR-01: records one mark / oracle context. Optional arguments (existing callers are unchanged):
+  //  * sourceTime: a VERIFIED exchange timestamp of the value (Hyperliquid does not send one with activeAssetCtx today). It is validated
+  //    (invalid, future, expired, non-monotonic are rejected) and makes the value SOURCE_TIME based.
+  //  * responseAt: the time a REST answer arrived. Under the receipt-time exception a round trip longer than MARK_RECEIPT_MAX_TRANSPORT_MS is rejected.
+  // Without a source time and without the owner-approved exception the value is stored as UNVERIFIED and is never fresh.
   ingestMark(
     symbol: string,
     ctx: Pick<HlAssetCtx, 'markPx' | 'oraclePx' | 'funding'> & Partial<Pick<HlAssetCtx, 'prevDayPx' | 'dayNtlVlm' | 'openInterest' | 'premium'>>,
     now = Date.now(),
     source: 'WS' | 'REST' = 'WS',
+    sourceTime: number | null = null,
+    responseAt: number | null = null,
   ): boolean {
     try {
       const mark = new Decimal(ctx.markPx);
       const oracle = new Decimal(ctx.oraclePx);
-      if (mark.lte(0) || oracle.lte(0)) return false;
+      if (!mark.isFinite() || !oracle.isFinite() || mark.lte(0) || oracle.lte(0)) {
+        this.rejectionCounts.set('INVALID_REFERENCE', (this.rejectionCounts.get('INVALID_REFERENCE') ?? 0) + 1);
+        return false;
+      }
       // A value that is OLDER than the stored one (a slow REST answer that was requested before a websocket update) never replaces it
       const stored = this.marks.get(symbol);
       if (stored && stored.receivedAt > now) {
         this.rejectionCounts.set('NON_MONOTONIC', (this.rejectionCounts.get('NON_MONOTONIC') ?? 0) + 1);
         return false;
       }
+
+      let timeBasis: NonNullable<MarkInfo['timeBasis']>;
+      if (sourceTime != null) {
+        // Verified source time: absolute validation (missing / invalid / future / expired / going backwards)
+        const verdict = validateSourceTime({ stream: 'MARK', sourceTime, now, previousSourceTime: stored?.sourceTime ?? null, clock: currentFeedClock(), limits: currentFeedLimits() });
+        if (!verdict.ok) {
+          this.rejectEvent(symbol, 'MARK', verdict.reason, sourceTime, now);
+          return false;
+        }
+        timeBasis = 'SOURCE_TIME';
+      } else if (markReceiptTimePolicyApproved) {
+        timeBasis = 'RECEIPT_POLICY';
+        // A slow REST round trip cannot prove how old the returned economic value is
+        if (source === 'REST' && responseAt != null && responseAt - now > markReceiptMaxTransportMs) {
+          this.rejectionCounts.set('TRANSPORT_TOO_SLOW', (this.rejectionCounts.get('TRANSPORT_TOO_SLOW') ?? 0) + 1);
+          logger.warn({ symbol, roundTripMs: responseAt - now, limitMs: markReceiptMaxTransportMs }, 'Rejected REST mark: request round trip too slow for the receipt-time policy');
+          return false;
+        }
+        // Mark and oracle of ONE message must agree inside the owner-approved tolerance, otherwise the reference is inconsistent
+        if (markReferenceToleranceBps != null && mark.minus(oracle).abs().div(oracle).mul(10_000).gt(markReferenceToleranceBps)) {
+          this.rejectionCounts.set('INCONSISTENT_REFERENCE', (this.rejectionCounts.get('INCONSISTENT_REFERENCE') ?? 0) + 1);
+          logger.warn({ symbol, mark: mark.toFixed(), oracle: oracle.toFixed() }, 'Rejected mark: mark and oracle are inconsistent');
+          this.markUnverified(symbol, 'MARK:INCONSISTENT_REFERENCE', now);
+          return false;
+        }
+      } else {
+        // No verified source time and no owner-approved exception: the value is kept for display only and is never fresh
+        timeBasis = 'UNVERIFIED';
+      }
+
       const info: MarkInfo = {
         symbol,
         mark,
@@ -784,11 +851,12 @@ class PriceFeed extends EventEmitter {
         premium: optionalDecimal(ctx.premium),
         receivedAt: now,
         source,
-        sourceTime: null,
-        timeBasis: markReceiptTimePolicyApproved ? 'RECEIPT_POLICY' : 'UNVERIFIED',
+        sourceTime: sourceTime ?? null,
+        timeBasis,
       };
       this.marks.set(symbol, info);
-      this.confirmStream(symbol, 'MARK');
+      // An UNVERIFIED value never confirms the verification state of the market
+      if (timeBasis !== 'UNVERIFIED') this.confirmStream(symbol, 'MARK');
       this.emit('mark', info);
       this.emitPrice(symbol);
       return true;
@@ -1045,7 +1113,7 @@ class PriceFeed extends EventEmitter {
       for (const { symbol, coin } of markets) {
         const ctx = ctxs.get(coin);
         // Aged from the moment the request was sent, never from the (later) response time
-        if (ctx) this.ingestMark(symbol, ctx, requestedAt, 'REST');
+        if (ctx) this.ingestMark(symbol, ctx, requestedAt, 'REST', null, Date.now());
       }
     } catch (err) {
       logger.warn({ err }, 'Could not load Hyperliquid mark snapshot');
@@ -1075,7 +1143,7 @@ class PriceFeed extends EventEmitter {
       const { ctxs, requestedAt } = await fetchMetaAndAssetCtxs();
       for (const [symbol, coin] of this.tracked) {
         const ctx = ctxs.get(coin);
-        if (ctx) this.ingestMark(symbol, ctx, requestedAt, 'REST');
+        if (ctx) this.ingestMark(symbol, ctx, requestedAt, 'REST', null, Date.now());
       }
     } catch (err) {
       logger.warn({ err }, 'Mark price REST fallback failed');
