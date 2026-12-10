@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../config/prisma';
 import { logger } from '../../config/logger';
 import { ApiError } from '../../utils/api-error';
@@ -9,6 +10,72 @@ import { postLedgerEntry } from '../ledger/ledger.service';
 import { createInvoice, fetchInvoiceStatus } from './plisio.client';
 import { buildRuleSnapshot } from '../risk/account-rules';
 import { getSetting } from '../settings/settings.service';
+import { INSTANT_FUNDED_CAP, PRODUCTS, quote, type ProductKey, type ProductRules } from './checkout-products';
+
+// The plan row a checkout product is linked to (account FK + rule version). Created on first use and never edited in place:
+// changed product rules need a new rule version (see plan-versioning), so accounts keep the rules they were bought with.
+async function productPlan(key: ProductKey) {
+  const existing = await prisma.plan.findUnique({ where: { productKey: key } });
+  if (existing) return existing;
+  const p = PRODUCTS[key];
+  return prisma.plan.upsert({
+    where: { productKey: key },
+    update: {},
+    create: {
+      productKey: key,
+      name: p.name,
+      // Variable: the purchase carries the bought size and the paid amount
+      accountSize: 0,
+      price: 0,
+      profitTargetPct: p.profitTargetPct,
+      dailyLossPct: p.dailyLossPct,
+      maxDrawdownPct: p.maxDrawdownPct,
+      maxLeverage: p.maxLeverage,
+      grossExposureMultiple: p.grossExposureMultiple,
+    },
+  });
+}
+
+// Pay-what-you-choose checkout: product + whole-dollar amount (+ the Capital Your Way choices) -> Plisio invoice.
+export async function createProductCheckout(userId: string, input: { product: ProductKey; amount: number; custom?: Partial<ProductRules> }) {
+  const q = quote(input.product, input.amount, input.custom);
+  const user = await prisma.user.findUniqueOrThrow({ where: { id: userId } });
+  if (!user.emailVerified) throw ApiError.forbidden('Please verify your email before buying');
+
+  if (input.product === 'INSTANT') {
+    // Active funded capital (other funded accounts included) may not go above the cap
+    const funded = await prisma.tradingAccount.aggregate({ where: { userId, stage: 'FUNDED', status: 'ACTIVE' }, _sum: { startingBalance: true } });
+    const current = toD(funded._sum.startingBalance ?? 0);
+    if (current.plus(q.fundingAmount).gt(INSTANT_FUNDED_CAP)) {
+      throw ApiError.unprocessable('FUNDED_CAPITAL_CAP', `Instant accounts are limited to $${INSTANT_FUNDED_CAP.toLocaleString('en-US')} of active funded capital in total`, {
+        cap: INSTANT_FUNDED_CAP,
+        current: current.toString(),
+        requested: q.fundingAmount,
+      });
+    }
+  }
+
+  const plan = await productPlan(input.product);
+  const purchase = await prisma.purchase.create({
+    data: {
+      userId,
+      planId: plan.id,
+      amount: q.amount,
+      currency: 'USD',
+      accountSize: q.fundingAmount,
+      customRules: input.product === 'CUSTOM' ? { ...q.rules, multiplier: q.multiplier } : Prisma.JsonNull,
+    },
+  });
+
+  const invoice = await createInvoice({
+    orderNumber: purchase.id,
+    orderName: `${q.name} · $${q.fundingAmount.toLocaleString('en-US')} account`,
+    amountUsd: String(q.amount),
+    email: user.email,
+  });
+  await prisma.purchase.update({ where: { id: purchase.id }, data: { plisioTxnId: invoice.txnId, plisioInvoiceUrl: invoice.invoiceUrl } });
+  return { purchaseId: purchase.id, invoiceUrl: invoice.invoiceUrl, quote: q };
+}
 
 // Step 1: the customer chooses a plan and gets a Plisio invoice link.
 export async function createCheckout(userId: string, planId: string) {
@@ -96,28 +163,42 @@ async function activatePurchase(purchaseId: string) {
 
     // purchaseId is UNIQUE on TradingAccount: a second account is impossible
     const payoutConfig = await getSetting('payout');
+    // Checkout products: the bought size, the product's stage (Instant = funded at once) and the chosen rules (Capital Your Way)
+    const product = purchase.plan.productKey ? PRODUCTS[purchase.plan.productKey as ProductKey] : null;
+    const size = purchase.accountSize ?? purchase.plan.accountSize;
+    const stage = product && !product.challenge ? 'FUNDED' : 'CHALLENGE';
+    const custom = purchase.customRules as (ProductRules & { multiplier: number }) | null;
+    const rulesPlan = custom
+      ? {
+          ...purchase.plan,
+          profitTargetPct: new Prisma.Decimal(custom.profitTargetPct),
+          dailyLossPct: new Prisma.Decimal(custom.dailyLossPct),
+          maxDrawdownPct: new Prisma.Decimal(custom.maxDrawdownPct),
+        }
+      : purchase.plan;
+    const splitPct = custom?.profitSplitPct ?? product?.profitSplitPct ?? payoutConfig.profitSplitPct;
     const account = await tx.tradingAccount.create({
       data: {
         userId: purchase.userId,
         planId: purchase.planId,
         purchaseId: purchase.id,
-        stage: 'CHALLENGE',
+        stage,
         // Immutable rule snapshot (Risk V5.1 RE-03): later plan edits never change this account
-        ruleSnapshot: buildRuleSnapshot(purchase.plan, purchase.plan.accountSize, 'CHALLENGE', payoutConfig.profitSplitPct),
-        startingBalance: purchase.plan.accountSize,
-        highWaterMark: purchase.plan.accountSize,
-        dayStartBalance: purchase.plan.accountSize,
-        dayStartEquity: purchase.plan.accountSize,
+        ruleSnapshot: buildRuleSnapshot(rulesPlan, size, stage, splitPct),
+        startingBalance: size,
+        highWaterMark: size,
+        dayStartBalance: size,
+        dayStartEquity: size,
       },
     });
     await postLedgerEntry(tx, {
       accountId: account.id,
       type: 'DEPOSIT',
-      amount: toD(purchase.plan.accountSize),
+      amount: toD(size),
       refType: 'purchase',
       refId: purchase.id,
       idempotencyKey: `purchase:${purchase.id}:deposit`,
-      description: 'Challenge account activation',
+      description: stage === 'FUNDED' ? 'Instant funded account activation' : 'Challenge account activation',
     });
     await createCommissionForPurchase(tx, purchase.id);
     await audit({ action: 'payment.activated', entity: 'Purchase', entityId: purchase.id, metadata: { accountId: account.id } }, tx);

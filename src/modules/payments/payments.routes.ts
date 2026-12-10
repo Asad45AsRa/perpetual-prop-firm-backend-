@@ -7,10 +7,43 @@ import { ApiError } from '../../utils/api-error';
 import { parse } from '../../utils/validate';
 import { verifyPlisioSignature } from './plisio.client';
 import * as service from './payments.service';
+import { CUSTOM_MULTIPLIER_RANGE, CUSTOM_OPTIONS, INSTANT_FUNDED_CAP, PAYMENT_MAX, PAYMENT_MIN, PRODUCTS, quote } from './checkout-products';
+
+const productBody = z.object({
+  product: z.enum(['ELITE', 'BREEZE', 'INSTANT', 'CUSTOM']),
+  amount: z.number(),
+  custom: z
+    .object({ profitTargetPct: z.number(), dailyLossPct: z.number(), maxDrawdownPct: z.number(), profitSplitPct: z.number() })
+    .partial()
+    .optional(),
+});
 
 export async function paymentRoutes(app: FastifyInstance) {
+  // Public: the pay-what-you-choose products, payment range and the Capital Your Way options
+  app.get('/products', async () => ({
+    payment: { min: PAYMENT_MIN, max: PAYMENT_MAX, currency: 'USD', wholeDollars: true },
+    instantFundedCap: INSTANT_FUNDED_CAP,
+    products: Object.values(PRODUCTS).map((p) => ({
+      key: p.key,
+      name: p.name,
+      multiplier: p.key === 'CUSTOM' ? CUSTOM_MULTIPLIER_RANGE : p.multiplier,
+      challenge: p.challenge,
+      rules: { profitTargetPct: p.profitTargetPct, dailyLossPct: p.dailyLossPct, maxDrawdownPct: p.maxDrawdownPct, profitSplitPct: p.profitSplitPct, minTradingDays: 0 },
+    })),
+    customOptions: CUSTOM_OPTIONS,
+  }));
+
+  // Public: what a choice buys (capital, rules, floors). The checkout re-computes it, so the client cannot change the price.
+  app.post('/quote', async (req) => {
+    const body = parse(productBody, req.body);
+    return quote(body.product, body.amount, body.custom);
+  });
+
+  // Checkout: { product, amount, custom? } (pay what you choose) or { planId } (classic fixed plan)
   app.post('/checkout', { preHandler: requirePortal('TRADER') }, async (req) => {
-    const { planId } = parse(z.object({ planId: z.string().uuid() }), req.body);
+    const raw = (req.body ?? {}) as Record<string, unknown>;
+    if ('product' in raw) return service.createProductCheckout(req.user!.id, parse(productBody, raw));
+    const { planId } = parse(z.object({ planId: z.string().uuid() }), raw);
     return service.createCheckout(req.user!.id, planId);
   });
 

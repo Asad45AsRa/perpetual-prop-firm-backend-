@@ -392,6 +392,8 @@ model Plan {
   // row with ruleVersion + 1 (supersedesId = the old row), so every existing account keeps the rules it was bought with.
   ruleVersion      Int             @default(1)
   supersedesId     String?         @db.Uuid
+  // Pay-what-you-choose checkout product this row stands for (ELITE, BREEZE, INSTANT, CUSTOM); null = classic fixed plan
+  productKey       String?         @unique
   createdAt        DateTime        @default(now())
   updatedAt        DateTime        @updatedAt
 
@@ -407,6 +409,10 @@ model Purchase {
   plan              Plan           @relation(fields: [planId], references: [id])
   amount            Decimal        @db.Decimal(20, 8)
   currency          String         @default("USD")
+  // Pay-what-you-choose checkout: starting capital bought (amount x multiplier) and, for CUSTOM, the chosen rules.
+  // Null on classic plan purchases (the plan's accountSize applies).
+  accountSize       Decimal?       @db.Decimal(20, 8)
+  customRules       Json?
   status            PurchaseStatus @default(PENDING)
   // Plisio invoice reference. Unique so one invoice maps to one purchase.
   plisioTxnId       String?        @unique
