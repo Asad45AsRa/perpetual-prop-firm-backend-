@@ -5,6 +5,7 @@ import { prisma, type Tx } from '../config/prisma';
 import { toD, ZERO } from '../utils/decimal';
 import { audit } from '../modules/audit/audit.service';
 import { syncPurchaseWithPlisio } from '../modules/payments/payments.service';
+import { releaseDueCommissions } from '../modules/affiliates/affiliates.service';
 import { applyPendingFunding, captureFundingBoundary, hourStartOf, replayMissedFundingBoundaries, verifyFundingRecovery } from '../modules/markets/funding.service';
 import { priceFeed } from '../modules/markets/price-feed';
 import { INSTANCE_ID, recordRecoveryCompleted, recoveryCompletedSince, setReadiness, setReadinessLostHandler, stopReadinessWatcher } from '../modules/risk/readiness';
@@ -317,6 +318,8 @@ export function startJobs() {
     // RK-02: an account whose reset is held (RESET_PENDING) is retried outside the reset hour too
     cron.schedule('*/5 * * * *', safe('daily-reset-hold-retry', retryHeldResets), utc),
     cron.schedule('*/5 * * * *', safe('stale-payments', checkStalePayments), utc),
+    // Affiliate commissions whose hold period is over become withdrawable
+    cron.schedule('*/10 * * * *', safe('affiliate-commission-release', async () => void (await releaseDueCommissions(prisma))), utc),
     // Hedging between accounts, copy trading and latency abuse: findings become flags for staff review
     cron.schedule('2-57/5 * * * *', safe('abuse-scan', async () => void (await runAbuseScan())), utc),
     cron.schedule('15 * * * *', safe('ledger-reconciliation', async () => void (await reconcileLedger())), utc),

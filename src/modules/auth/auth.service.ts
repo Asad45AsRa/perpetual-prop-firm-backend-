@@ -7,6 +7,7 @@ import { ApiError } from '../../utils/api-error';
 import { generateReferralCode } from '../../utils/crypto';
 import { emailTemplates, sendEmail } from '../../services/email.service';
 import { audit } from '../audit/audit.service';
+import { onReferralSignup } from '../affiliates/affiliates.service';
 import { loadAccess } from '../rbac/rbac.service';
 import { currentSessionHash, deviceLabel, endSession, revokeAllSessions, startSession } from './session';
 
@@ -162,6 +163,8 @@ async function signInOrCreate(emailAddr: string, meta: SignupMeta, extra: { goog
       lastLoginAt: new Date(),
     },
   });
+  // Affiliate program: tell the referrer and re-check their level (best effort, never blocks the sign-up)
+  if (user.referredById) void onReferralSignup(user.referredById, user.id);
   return { user, isNewUser: true };
 }
 

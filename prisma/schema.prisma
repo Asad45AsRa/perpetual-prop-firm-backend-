@@ -200,6 +200,39 @@ enum CommissionStatus {
   REJECTED
 }
 
+// Affiliate program levels (frontend: Axis 0-50 referrals, Onyx 51-250, Apex 251+). Thresholds and rates live in the
+// "affiliate" platform setting; an admin can also force a level for one affiliate (AffiliateProfile.levelOverride).
+enum AffiliateLevel {
+  AXIS
+  ONYX
+  APEX
+}
+
+enum AffiliateStatus {
+  ACTIVE
+  SUSPENDED
+}
+
+// INITIAL = first paid purchase of a referred user (level commission). RECURRING = every later paid purchase (renewal rate).
+enum CommissionKind {
+  INITIAL
+  RECURRING
+}
+
+enum AffiliatePayoutStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  PAID
+}
+
+enum GiveawayRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  FULFILLED
+}
+
 // ------------------------------ Users --------------------------------
 
 model User {
@@ -254,6 +287,15 @@ model User {
   payouts        Payout[]
   commissions    Commission[]     @relation("AffiliateCommissions")
   auditLogs      AuditLog[]
+
+  // Affiliate program
+  affiliateProfile       AffiliateProfile?
+  referredCommissions    Commission[]                @relation("CommissionReferred")
+  affiliatePayouts       AffiliatePayout[]           @relation("AffiliatePayouts")
+  referralClicks         ReferralClick[]             @relation("AffiliateClicks")
+  affiliateNotifications AffiliateNotification[]     @relation("AffiliateNotifications")
+  levelAchievements      AffiliateLevelAchievement[] @relation("AffiliateLevelAchievements")
+  giveawayRequests       GiveawayRequest[]           @relation("AffiliateGiveawayRequests")
 
   @@index([role])
 }
@@ -968,6 +1010,32 @@ model Payout {
   @@index([userId])
 }
 
+// Affiliate settings of one customer. Created on first use. Every "override" column is an admin decision for THIS affiliate:
+// null = follow the level (rates) or the platform setting (hold days).
+model AffiliateProfile {
+  id                    String          @id @default(uuid()) @db.Uuid
+  userId                String          @unique @db.Uuid
+  user                  User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // Display name for the admin console (set when an admin adds the affiliate by hand)
+  name                  String?
+  status                AffiliateStatus @default(ACTIVE)
+  suspendReason         String?
+  suspendedAt           DateTime?
+  // Admin can force a level (pass a level) and any commission / recurring percentage (10 means 10 percent)
+  levelOverride         AffiliateLevel?
+  commissionPctOverride Decimal?        @db.Decimal(10, 4)
+  recurringPctOverride  Decimal?        @db.Decimal(10, 4)
+  // Days a commission is held before it can be withdrawn (null = platform setting)
+  holdDays              Int?
+  // Payout wallet: USDC on BNB Smart Chain (BEP-20)
+  payoutWallet          String?
+  walletUpdatedAt       DateTime?
+  // Optimistic locking for admin edits (409 when two admins edit at once)
+  version               Int             @default(1)
+  createdAt             DateTime        @default(now())
+  updatedAt             DateTime        @updatedAt
+}
+
 model Commission {
   id              String           @id @default(uuid()) @db.Uuid
   affiliateUserId String           @db.Uuid
@@ -976,10 +1044,120 @@ model Commission {
   purchaseId      String           @unique @db.Uuid
   purchase        Purchase         @relation(fields: [purchaseId], references: [id])
   amount          Decimal          @db.Decimal(20, 8)
+  // PENDING = inside the hold period (or waiting for review), APPROVED = withdrawable, PAID = paid out, REJECTED = reversed
   status          CommissionStatus @default(PENDING)
+  kind            CommissionKind   @default(INITIAL)
+  // Snapshot at purchase time: the percentage used, the purchase amount it was applied to and the affiliate level
+  ratePct         Decimal          @default(0) @db.Decimal(10, 4)
+  baseAmount      Decimal          @default(0) @db.Decimal(20, 8)
+  level           AffiliateLevel?
+  referredUserId  String?          @db.Uuid
+  referredUser    User?            @relation("CommissionReferred", fields: [referredUserId], references: [id])
+  // null = needs a manual decision (rows created before the hold period existed)
+  holdUntil       DateTime?
+  releasedAt      DateTime?
+  paidAt          DateTime?
+  // Set while the commission is part of a withdrawal request
+  payoutId        String?          @db.Uuid
+  payout          AffiliatePayout? @relation(fields: [payoutId], references: [id])
+  // Fraud signal for staff review (for example "same-ip-signups")
+  flag            String?
+  reason          String?
   createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @default(now()) @updatedAt
 
   @@index([affiliateUserId])
+  @@index([affiliateUserId, status])
+  @@index([status, holdUntil])
+  @@index([payoutId])
+  @@index([referredUserId])
+  @@index([createdAt])
+}
+
+// Withdrawal request of an affiliate: all withdrawable commissions at that moment, paid to the saved wallet.
+model AffiliatePayout {
+  id              String                @id @default(uuid()) @db.Uuid
+  affiliateUserId String                @db.Uuid
+  affiliate       User                  @relation("AffiliatePayouts", fields: [affiliateUserId], references: [id])
+  amount          Decimal               @db.Decimal(20, 8)
+  asset           String                @default("USDC")
+  network         String                @default("BEP20")
+  walletAddress   String
+  status          AffiliatePayoutStatus @default(PENDING)
+  // Latest hold end of the commissions inside this payout (approval is refused before it)
+  holdUntil       DateTime
+  txHash          String?
+  explorerUrl     String?
+  reviewedById    String?               @db.Uuid
+  reviewedAt      DateTime?
+  rejectReason    String?
+  paidAt          DateTime?
+  createdAt       DateTime              @default(now())
+  updatedAt       DateTime              @updatedAt
+
+  commissions Commission[]
+
+  @@index([status, createdAt])
+  @@index([affiliateUserId])
+}
+
+// One unique visit of a referral link per visitor and day (visitor = hash of IP + browser, never the raw IP).
+model ReferralClick {
+  id              String   @id @default(uuid()) @db.Uuid
+  affiliateUserId String   @db.Uuid
+  affiliate       User     @relation("AffiliateClicks", fields: [affiliateUserId], references: [id], onDelete: Cascade)
+  visitorHash     String
+  day             DateTime @db.Date
+  createdAt       DateTime @default(now())
+
+  @@unique([affiliateUserId, visitorHash, day])
+  @@index([affiliateUserId, createdAt])
+}
+
+// Bell dropdown of the affiliate dashboard. type = the icon name used by the frontend:
+// referrals | commissions | payouts | certificates | giveaways | leaderboard
+model AffiliateNotification {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  user      User      @relation("AffiliateNotifications", fields: [userId], references: [id], onDelete: Cascade)
+  type      String
+  title     String
+  body      String
+  href      String?
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, createdAt])
+}
+
+// The moment an affiliate reached a level (own referrals or admin). Drives certificates and "level unlocked" messages.
+model AffiliateLevelAchievement {
+  id        String         @id @default(uuid()) @db.Uuid
+  userId    String         @db.Uuid
+  user      User           @relation("AffiliateLevelAchievements", fields: [userId], references: [id], onDelete: Cascade)
+  level     AffiliateLevel
+  // REFERRALS or ADMIN
+  source    String
+  reachedAt DateTime       @default(now())
+
+  @@unique([userId, level])
+}
+
+// "Submit Request" on the Giveaways page: one request per level.
+model GiveawayRequest {
+  id           String                @id @default(uuid()) @db.Uuid
+  userId       String                @db.Uuid
+  user         User                  @relation("AffiliateGiveawayRequests", fields: [userId], references: [id], onDelete: Cascade)
+  level        AffiliateLevel
+  status       GiveawayRequestStatus @default(PENDING)
+  note         String?
+  reviewedById String?               @db.Uuid
+  reviewedAt   DateTime?
+  createdAt    DateTime              @default(now())
+  updatedAt    DateTime              @updatedAt
+
+  @@unique([userId, level])
+  @@index([status, createdAt])
 }
 
 // ------------------------- Platform & content ------------------------

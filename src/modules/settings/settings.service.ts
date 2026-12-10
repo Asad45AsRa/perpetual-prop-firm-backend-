@@ -1,5 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '../../config/prisma';
+import { AFFILIATE_SETTING_DEFAULTS } from '../affiliates/affiliates.rules';
 
 // Business values live in the database so admins can change them without
 // a deploy. Each key has a typed default used until an admin saves a value.
@@ -67,9 +68,8 @@ export const SETTING_DEFAULTS = {
     instantFirstMinProfitPct: '1',
     instantFirstMaxGrossPct: '5',
   },
-  affiliate: {
-    commissionPct: '10',
-  },
+  // Affiliate program: levels with their rates, hold days, minimum withdrawal (see affiliates/affiliates.rules.ts)
+  affiliate: AFFILIATE_SETTING_DEFAULTS,
   // Admin console kill switches (frontend Platform settings). Shown to every staff member via /admin/auth/me.
   killSwitches: {
     pauseTrading: false,
