@@ -17,6 +17,7 @@ const paging = z.object({
 });
 const range = z.enum(RANGES).default('30d');
 
+
 const writeLimit = { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } };
 const publicLimit = { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } };
 

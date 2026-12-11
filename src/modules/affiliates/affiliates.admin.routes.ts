@@ -43,6 +43,7 @@ export async function adminAffiliateRoutes(app: FastifyInstance) {
       }),
       req.body,
     );
+    
     return reply.status(201).send(await admin.createAffiliate(body, req.user!.id));
   });
 

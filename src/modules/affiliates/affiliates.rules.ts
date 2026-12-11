@@ -45,6 +45,7 @@ const levelSchema = z.object({
   minReferrals: z.coerce.number().int().min(0).max(1_000_000),
   commissionPct: pct,
   recurringPct: pct,
+  
 });
 
 export const affiliateSettingsSchema = z
