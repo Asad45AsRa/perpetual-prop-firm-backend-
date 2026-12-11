@@ -40,6 +40,10 @@ const schema = z.object({
   // Anyone could sign in as anyone with it, so it is ignored in production (see fixedLoginCode below).
   FIXED_LOGIN_CODE: z.string().regex(/^\d{6}$/, 'FIXED_LOGIN_CODE must be 6 digits').optional(),
 
+  // TESTING ONLY: the pay-what-you-choose checkout creates the account at once, without a Plisio payment ($0 recorded,
+  // no affiliate commission). Every other checkout rule still applies. Ignored in production (see freeCheckout below).
+  FREE_CHECKOUT: z.enum(['true', 'false']).optional(),
+
   // B35: which proxies may set the client IP (X-Forwarded-For). "true" trusts every hop (only safe when the API is reachable ONLY through
   // the platform proxy, e.g. Render). A number = that many proxy hops, a comma separated list = those proxy addresses / CIDRs, "false" = none.
   TRUST_PROXY: z.string().default('true'),
@@ -149,6 +153,7 @@ export const env = parsed.data;
 export const isProd = env.APP_ENV === 'production';
 // Never in production, whatever the env says.
 export const fixedLoginCode = isProd ? undefined : env.FIXED_LOGIN_CODE;
+export const freeCheckout = !isProd && env.FREE_CHECKOUT === 'true';
 export const launchSymbols = env.LAUNCH_SYMBOLS.split(',')
   .map((s) => s.trim().toUpperCase())
   .filter(Boolean);

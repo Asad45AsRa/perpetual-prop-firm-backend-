@@ -18,6 +18,7 @@ import { affiliateRoutes } from './modules/affiliates/affiliates.routes';
 import { authRoutes } from './modules/auth/auth.routes';
 import { hasSessionCookie } from './modules/auth/session';
 import { contentRoutes } from './modules/content/content.routes';
+import { statsRoutes } from './modules/stats/stats.routes';
 import { healthRoutes } from './modules/health/health.routes';
 import { marketRoutes } from './modules/markets/market.routes';
 import { marketWebSocket } from './modules/markets/market.ws';
@@ -128,6 +129,7 @@ export async function buildApp() {
     await v1.register(payoutRoutes, { prefix: '/payouts' });
     await v1.register(affiliateRoutes, { prefix: '/affiliates' });
     await v1.register(contentRoutes, { prefix: '/content' });
+    await v1.register(statsRoutes, { prefix: '/stats' });
     // Admin sign-in is outside the signed-in admin routes.
     await v1.register(adminAuthRoutes, { prefix: '/admin/auth' });
     await v1.register(adminRoutes, { prefix: '/admin' });

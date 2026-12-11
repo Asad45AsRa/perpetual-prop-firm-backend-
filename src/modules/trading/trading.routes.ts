@@ -110,6 +110,15 @@ export async function tradingRoutes(app: FastifyInstance) {
 
   app.get('/accounts', async (req) => service.listMyAccounts(req.user!.id));
 
+  // The trader's own events for the bell (activations, breaches, target reached, payouts), newest first
+  app.get('/notifications', async (req) => service.listMyNotifications(req.user!.id));
+
+  // Trader leaderboard: net trading result over the last N days (public profiles + the caller's own position)
+  app.get('/leaderboard', async (req) => {
+    const { days } = parse(z.object({ days: z.coerce.number().int().min(1).max(365).default(15) }), req.query);
+    return service.getLeaderboard(req.user!.id, days);
+  });
+
   // Risk and breach history of the account, newest first (cursor = nextBefore of the previous page)
   app.get('/accounts/:accountId/risk-events', async (req) => {
     const { accountId } = parse(accountParams, req.params);

@@ -7,10 +7,10 @@ import { ApiError } from '../../utils/api-error';
 import { parse } from '../../utils/validate';
 import { verifyPlisioSignature } from './plisio.client';
 import * as service from './payments.service';
-import { CUSTOM_MULTIPLIER_RANGE, CUSTOM_OPTIONS, INSTANT_FUNDED_CAP, PAYMENT_MAX, PAYMENT_MIN, PRODUCTS, quote } from './checkout-products';
+import { CUSTOM_MULTIPLIER_RANGE, CUSTOM_OPTIONS, FEE_STEP, INSTANT_FUNDED_CAP, MAX_ACCOUNT_SIZE, PAYMENT_MAX, PAYMENT_MIN, PRODUCTS, PRODUCT_KEYS, maxFeeFor, quote } from './checkout-products';
 
 const productBody = z.object({
-  product: z.enum(['ELITE', 'BREEZE', 'INSTANT', 'CUSTOM']),
+  product: z.enum(PRODUCT_KEYS as [string, ...string[]]).transform((v) => v as (typeof PRODUCT_KEYS)[number]),
   amount: z.number(),
   custom: z
     .object({ profitTargetPct: z.number(), dailyLossPct: z.number(), maxDrawdownPct: z.number(), profitSplitPct: z.number() })
@@ -19,18 +19,26 @@ const productBody = z.object({
 });
 
 export async function paymentRoutes(app: FastifyInstance) {
-  // Public: the pay-what-you-choose products, payment range and the Capital Your Way options
+  // Public: the products that can be bought now (disabled ones are left out), fee range / step, limits, Capital Your Way options
   app.get('/products', async () => ({
-    payment: { min: PAYMENT_MIN, max: PAYMENT_MAX, currency: 'USD', wholeDollars: true },
+    payment: { min: PAYMENT_MIN, max: PAYMENT_MAX, step: FEE_STEP, currency: 'USD', wholeDollars: FEE_STEP === 1 },
+    maxAccountSize: MAX_ACCOUNT_SIZE,
     instantFundedCap: INSTANT_FUNDED_CAP,
-    products: Object.values(PRODUCTS).map((p) => ({
-      key: p.key,
-      name: p.name,
-      multiplier: p.key === 'CUSTOM' ? CUSTOM_MULTIPLIER_RANGE : p.multiplier,
-      challenge: p.challenge,
-      rules: { profitTargetPct: p.profitTargetPct, dailyLossPct: p.dailyLossPct, maxDrawdownPct: p.maxDrawdownPct, profitSplitPct: p.profitSplitPct, minTradingDays: 0 },
-    })),
-    customOptions: CUSTOM_OPTIONS,
+    products: Object.values(PRODUCTS)
+      .filter((p) => p.enabled)
+      .map((p) => ({
+        key: p.key,
+        version: p.version,
+        name: p.name,
+        multiplier: p.key === 'CUSTOM' ? CUSTOM_MULTIPLIER_RANGE : p.multiplier,
+        // Highest fee that stays inside the account ceiling (Capital Your Way: it depends on the choices, the quote returns it)
+        maxFee: p.key === 'CUSTOM' ? { min: maxFeeFor(CUSTOM_MULTIPLIER_RANGE.max), max: maxFeeFor(CUSTOM_MULTIPLIER_RANGE.min) } : maxFeeFor(p.multiplier),
+        challenge: p.challenge,
+        stage: p.challenge ? 'CHALLENGE' : 'FUNDED',
+        rules: { profitTargetPct: p.profitTargetPct, dailyLossPct: p.dailyLossPct, maxDrawdownPct: p.maxDrawdownPct, profitSplitPct: p.profitSplitPct, minTradingDays: 0 },
+        exposure: { grossExposureMultiple: p.grossExposureMultiple, maxLeverage: p.maxLeverage },
+      })),
+    customOptions: PRODUCTS.CUSTOM.enabled ? CUSTOM_OPTIONS : null,
   }));
 
   // Public: what a choice buys (capital, rules, floors). The checkout re-computes it, so the client cannot change the price.

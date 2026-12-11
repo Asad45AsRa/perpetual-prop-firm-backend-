@@ -68,6 +68,11 @@ export const SETTING_DEFAULTS = {
     instantFirstMinProfitPct: '1',
     instantFirstMaxGrossPct: '5',
   },
+  // Public site figures that cannot be computed from the database (shown on the home page)
+  site: {
+    // Treasury set aside for trader payouts, in USD
+    payoutReserveUsd: '0',
+  },
   // Affiliate program: levels with their rates, hold days, minimum withdrawal (see affiliates/affiliates.rules.ts)
   affiliate: AFFILIATE_SETTING_DEFAULTS,
   // Admin console kill switches (frontend Platform settings). Shown to every staff member via /admin/auth/me.

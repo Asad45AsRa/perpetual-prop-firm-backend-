@@ -343,6 +343,118 @@ components:
       type: object
       properties:
         ok: { type: boolean, example: true }
+    ProductRules:
+      type: object
+      required: [profitTargetPct, dailyLossPct, maxDrawdownPct, profitSplitPct]
+      properties:
+        profitTargetPct: { type: number, description: 'Evaluation target in % of the account size (0 for funded-at-once products).' }
+        dailyLossPct: { type: number }
+        maxDrawdownPct: { type: number, description: Static max loss in % of the account size. }
+        profitSplitPct: { type: number, description: Trader share of profit in %. }
+    CheckoutProductKey:
+      type: string
+      enum: [ELITE, BREEZE, INSTANT, CUSTOM]
+      description: 'Elite 115x, Breeze 75x, Instant 35x (funded at once), Capital Your Way (CUSTOM) 35-215x. Disabled products are refused with PRODUCT_UNAVAILABLE.'
+    CheckoutRequest:
+      type: object
+      required: [product, amount]
+      properties:
+        product: { $ref: '#/components/schemas/CheckoutProductKey' }
+        amount: { type: integer, description: 'Fee in USD: from payment.min to the product maxFee, on payment.step. size = amount x multiplier.', example: 100 }
+        custom:
+          description: 'CUSTOM only: the chosen rules (each must be one of customOptions; dailyLossPct <= maxDrawdownPct). Omitted fields use 10 / 3 / 6 / 80.'
+          allOf: [{ $ref: '#/components/schemas/ProductRules' }]
+    ProductSnapshot:
+      type: object
+      description: The accepted quote frozen on the purchase. Activation builds the account from this only; later product changes never alter it.
+      required: [product, version, name, fee, multiplier, accountSize, stage, profitTargetPct, dailyLossPct, maxDrawdownPct, profitSplitPct, grossExposureMultiple, maxLeverage, quotedAt]
+      properties:
+        product: { $ref: '#/components/schemas/CheckoutProductKey' }
+        version: { type: integer, description: Product rule version. }
+        name: { type: string }
+        fee: { type: integer }
+        multiplier: { type: number }
+        accountSize: { type: number, maximum: 200000 }
+        stage: { type: string, enum: [CHALLENGE, FUNDED] }
+        profitTargetPct: { type: number }
+        dailyLossPct: { type: number }
+        maxDrawdownPct: { type: number }
+        profitSplitPct: { type: number }
+        grossExposureMultiple: { type: number }
+        maxLeverage: { type: integer }
+        quotedAt: { type: string, format: date-time }
+    CheckoutQuote:
+      type: object
+      required: [product, version, name, amount, multiplier, fundingAmount, challenge, stage, rules, limits, initialDailyFloor, staticFloor, snapshot]
+      properties:
+        product: { $ref: '#/components/schemas/CheckoutProductKey' }
+        version: { type: integer }
+        name: { type: string }
+        amount: { type: integer, description: Fee in USD. }
+        multiplier: { type: number }
+        fundingAmount: { type: number, description: 'Account size = amount x multiplier (never above maxAccountSize).', example: 7500 }
+        challenge: { type: boolean }
+        stage: { type: string, enum: [CHALLENGE, FUNDED] }
+        rules:
+          allOf:
+            - { $ref: '#/components/schemas/ProductRules' }
+            - type: object
+              properties:
+                minTradingDays: { type: integer, example: 0 }
+                payoutFrequency: { type: string }
+        limits:
+          type: object
+          required: [minFee, maxFee, feeStep, maxAccountSize]
+          properties:
+            minFee: { type: integer, example: 25 }
+            maxFee: { type: integer, description: Highest fee for this choice inside the account ceiling., example: 1500 }
+            feeStep: { type: integer, example: 1 }
+            maxAccountSize: { type: number, example: 200000 }
+        initialDailyFloor: { type: number, description: 'size x (1 - dailyLossPct / 100)', example: 7200 }
+        staticFloor: { type: number, description: 'size x (1 - maxDrawdownPct / 100)', example: 6975 }
+        snapshot: { $ref: '#/components/schemas/ProductSnapshot' }
+    CheckoutProducts:
+      type: object
+      required: [payment, maxAccountSize, instantFundedCap, products, customOptions]
+      properties:
+        payment:
+          type: object
+          properties:
+            min: { type: integer, example: 25 }
+            max: { type: integer, example: 1500 }
+            step: { type: integer, example: 1 }
+            currency: { type: string, example: USD }
+            wholeDollars: { type: boolean }
+        maxAccountSize: { type: number, example: 200000 }
+        instantFundedCap: { type: number, description: Total active funded capital per trader for Instant purchases., example: 500000 }
+        products:
+          type: array
+          description: Enabled products only.
+          items:
+            type: object
+            required: [key, version, name, multiplier, maxFee, challenge, stage, rules, exposure]
+            properties:
+              key: { $ref: '#/components/schemas/CheckoutProductKey' }
+              version: { type: integer }
+              name: { type: string }
+              multiplier: { description: 'Number, or { min, max } for CUSTOM.' }
+              maxFee: { description: 'Integer, or { min, max } for CUSTOM (depends on the choices; the quote returns the exact one).' }
+              challenge: { type: boolean }
+              stage: { type: string, enum: [CHALLENGE, FUNDED] }
+              rules: { $ref: '#/components/schemas/ProductRules' }
+              exposure:
+                type: object
+                properties:
+                  grossExposureMultiple: { type: number }
+                  maxLeverage: { type: integer }
+        customOptions:
+          nullable: true
+          type: object
+          properties:
+            profitTargetPct: { type: array, items: { type: number } }
+            dailyLossPct: { type: array, items: { type: number } }
+            maxDrawdownPct: { type: array, items: { type: number } }
+            profitSplitPct: { type: array, items: { type: number } }
     Role:
       type: string
       description: Database role, used in `EffectiveAccess`.
@@ -1928,6 +2040,113 @@ paths:
               example: { code: MARKET_DATA_UNAVAILABLE, message: Candle data is temporarily unavailable, requestId: 3f0c... }
 
   # ----------------------------------------------------------------- Trading
+  /api/v1/payments/products:
+    get:
+      tags: [Checkout]
+      summary: Checkout products, fee range / step, account ceiling and the Capital Your Way options
+      security: []
+      x-rbac: public
+      responses:
+        '200': { description: Products that can be bought now, content: { application/json: { schema: { $ref: '#/components/schemas/CheckoutProducts' } } } }
+  /api/v1/payments/quote:
+    post:
+      tags: [Checkout]
+      summary: What a choice buys (server-computed size, rules, floors, limits and the snapshot a purchase keeps)
+      security: []
+      x-rbac: public
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/CheckoutRequest' } } } }
+      responses:
+        '200': { description: Quote, content: { application/json: { schema: { $ref: '#/components/schemas/CheckoutQuote' } } } }
+        '400': { description: Malformed body (BAD_REQUEST / VALIDATION_ERROR), content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422':
+          description: 'INVALID_AMOUNT (outside min..max or off the step), INVALID_CUSTOM_RULES, ACCOUNT_SIZE_LIMIT (details.maxFee), PRODUCT_UNAVAILABLE, INVALID_PRODUCT'
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+  /api/v1/payments/checkout:
+    post:
+      tags: [Checkout]
+      summary: Buy an account
+      description: |
+        `{ product, amount, custom? }`: the server re-computes the quote (nothing the browser shows is trusted), freezes it on the purchase
+        and returns the crypto invoice. Activation (after payment) creates the account from the frozen snapshot under a per-user lock and
+        re-checks the $200,000 account ceiling and the Instant funded capital cap; a purchase that would break a cap is held as NEEDS_REVIEW.
+        `{ planId }`: classic fixed plans only (product placeholder rows, zero-size plans and plans above the ceiling are refused).
+        Local testing only (FREE_CHECKOUT, ignored in production): the account is created at once and returned as `account` with `free: true`.
+      security: [{ customerCookie: [] }]
+      x-rbac: portal:TRADER
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - { $ref: '#/components/schemas/CheckoutRequest' }
+                - { type: object, required: [planId], properties: { planId: { type: string, format: uuid } } }
+      responses:
+        '200':
+          description: Purchase created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  purchaseId: { type: string, format: uuid }
+                  free: { type: boolean }
+                  invoiceUrl: { type: string, description: Crypto invoice (paid checkout). }
+                  account: { type: object, additionalProperties: true, description: Created account (free local checkout only). }
+                  quote: { $ref: '#/components/schemas/CheckoutQuote' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Email not verified, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422':
+          description: 'Quote errors (see /quote), FUNDED_CAPITAL_CAP (details.cap / current / requested), PLAN_NOT_AVAILABLE (legacy placeholder or invalid plan)'
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+  /api/v1/payments/purchases:
+    get:
+      tags: [Checkout]
+      summary: My purchases (plan name / size and the account each one created)
+      security: [{ customerCookie: [] }]
+      x-rbac: portal:TRADER
+      responses:
+        '200': { description: Purchases, newest first, content: { application/json: { schema: { type: array, items: { type: object, additionalProperties: true } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/stats:
+    get:
+      tags: [Public]
+      summary: Public platform figures (payout reserve, lifetime payouts, average payout time, funded AUM, traded volume, active traders, latest payouts)
+      security: []
+      x-rbac: public
+      responses:
+        '200': { description: Figures (cached 60 s), content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+  /api/v1/trading/accounts/{accountId}/trades:
+    get:
+      tags: [Trading]
+      summary: Closed trades rebuilt from every fill (open time, duration, entry + exit fees, funding), ledger balance per UTC day and totals
+      security: [{ customerCookie: [] }]
+      x-rbac: portal:TRADER + ownership
+      parameters: [{ $ref: '#/components/parameters/AccountIdParam' }]
+      responses:
+        '200': { description: Trade history, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/trading/notifications:
+    get:
+      tags: [Trading]
+      summary: "The trader's own events: account activations, breaches, target reached, forced closes, payout updates (newest first)"
+      security: [{ customerCookie: [] }]
+      x-rbac: portal:TRADER
+      responses:
+        '200': { description: '{ items: [{ id, kind, title, body, href, time }] }', content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/trading/leaderboard:
+    get:
+      tags: [Trading]
+      summary: Traders ranked by net trading result over the last N days (public profiles + your own position)
+      security: [{ customerCookie: [] }]
+      x-rbac: portal:TRADER
+      parameters: [{ name: days, in: query, schema: { type: integer, minimum: 1, maximum: 365, default: 15 } }]
+      responses:
+        '200': { description: '{ period, rows: [{ rank, name, avatar, pnl, winRatePct, volume, trades }], you }', content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
   /api/v1/trading/accounts:
     get:
       tags: [Trading]

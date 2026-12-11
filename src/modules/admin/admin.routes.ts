@@ -267,6 +267,7 @@ export async function adminRoutes(app: FastifyInstance) {
     trading: await getSetting('trading'),
     payout: await getSetting('payout'),
     affiliate: await getSetting('affiliate'),
+    site: await getSetting('site'),
   }));
   app.put('/settings/:key', { preHandler: requireAccess('settings', 'manage', 'settings.edit') }, async (req) => {
     const { key } = req.params as { key: string };

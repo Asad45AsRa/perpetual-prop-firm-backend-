@@ -393,12 +393,16 @@ model Plan {
   ruleVersion      Int             @default(1)
   supersedesId     String?         @db.Uuid
   // Pay-what-you-choose checkout product this row stands for (ELITE, BREEZE, INSTANT, CUSTOM); null = classic fixed plan
-  productKey       String?         @unique
+  productKey       String?
+  // Product rule version (CHK-06): one immutable plan row per product + version
+  productVersion   Int?
   createdAt        DateTime        @default(now())
   updatedAt        DateTime        @updatedAt
 
   purchases Purchase[]
   accounts  TradingAccount[]
+
+  @@unique([productKey, productVersion])
 }
 
 model Purchase {
@@ -413,6 +417,8 @@ model Purchase {
   // Null on classic plan purchases (the plan's accountSize applies).
   accountSize       Decimal?       @db.Decimal(20, 8)
   customRules       Json?
+  // Frozen accepted quote (product, version, size, stage, rules, split): activation builds the account from this only (CHK-06)
+  productSnapshot   Json?
   status            PurchaseStatus @default(PENDING)
   // Plisio invoice reference. Unique so one invoice maps to one purchase.
   plisioTxnId       String?        @unique

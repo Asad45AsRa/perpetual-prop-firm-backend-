@@ -417,3 +417,112 @@ export async function getTradeHistory(userId: string, accountId: string) {
     },
   };
 }
+
+// Trader bell (GET /trading/notifications): the trader's own events, newest first, built from the records that already
+// exist (account activations, risk events, payouts). Nothing is stored for it; the client keeps its read state.
+const RISK_NOTICES: Record<string, { title: string; body: string }> = {
+  DAILY_LOSS_BREACH: { title: 'Daily loss limit reached', body: 'The account was breached by the daily loss rule.' },
+  MAX_DRAWDOWN_BREACH: { title: 'Max loss limit reached', body: 'The account was breached by the max drawdown rule.' },
+  FORCED_CLOSE: { title: 'Positions closed', body: 'Open positions were closed after a breach.' },
+  LIQUIDATION: { title: 'Liquidation', body: 'A position was liquidated.' },
+  PROFIT_TARGET_REACHED: { title: 'Profit target reached', body: 'The challenge objective is met.' },
+  MANUAL_LOCK: { title: 'Account locked', body: 'The risk team locked the account.' },
+  PROTECTIVE_EXIT_PENDING: { title: 'TP / SL close pending', body: 'A triggered TP / SL could not close the whole position yet.' },
+};
+const PAYOUT_NOTICES: Record<string, string> = {
+  REQUESTED: 'Payout requested',
+  APPROVED: 'Payout approved',
+  REJECTED: 'Payout rejected',
+  SENT: 'Payout sent',
+  CONFIRMED: 'Payout confirmed on-chain',
+  FAILED: 'Payout failed',
+};
+
+export async function listMyNotifications(userId: string, limit = 30) {
+  const accounts = await prisma.tradingAccount.findMany({ where: { userId }, include: { plan: { select: { name: true } } }, orderBy: { createdAt: 'desc' } });
+  const ids = accounts.map((a) => a.id);
+  const name = (id: string) => `Account #PE-${id.slice(-4).toUpperCase()}`;
+  const [events, payouts] = await Promise.all([
+    prisma.riskEvent.findMany({ where: { accountId: { in: ids }, type: { in: Object.keys(RISK_NOTICES) as never[] } }, orderBy: { createdAt: 'desc' }, take: limit }),
+    prisma.payout.findMany({ where: { userId }, orderBy: { updatedAt: 'desc' }, take: limit }),
+  ]);
+  const usd = (v: Decimal.Value) => `$${toD(v).toDecimalPlaces(2).toNumber().toLocaleString('en-US')}`;
+  const items = [
+    ...accounts.map((a) => ({
+      id: `account:${a.id}`,
+      kind: 'account',
+      title: `${name(a.id)} is ready`,
+      // "$100K Challenge" plans already say "Challenge"; product plans (Elite, Breeze, ...) get the kind added
+      body: `${usd(a.startingBalance.toString())} ${a.plan.name}${/challenge$/i.test(a.plan.name) ? '' : a.stage === 'FUNDED' ? ' funded account' : ' challenge'} is active.`,
+      href: '/dashboard/accounts',
+      time: a.createdAt.toISOString(),
+    })),
+    ...events.map((e) => ({
+      id: `risk:${e.id}`,
+      kind: 'risk',
+      title: RISK_NOTICES[e.type].title,
+      body: `${name(e.accountId)} · ${RISK_NOTICES[e.type].body}`,
+      href: '/dashboard/accounts',
+      time: e.createdAt.toISOString(),
+    })),
+    ...payouts.map((p) => ({
+      id: `payout:${p.id}:${p.status}`,
+      kind: 'payout',
+      title: PAYOUT_NOTICES[p.status] ?? 'Payout update',
+      body: `${usd(p.amount.toString())} from ${name(p.accountId)}${p.status === 'REJECTED' && p.rejectReason ? ` · ${p.rejectReason}` : ''}`,
+      href: '/dashboard/payouts',
+      time: p.updatedAt.toISOString(),
+    })),
+  ];
+  return { items: items.sort((a, b) => b.time.localeCompare(a.time)).slice(0, limit) };
+}
+
+// Trader leaderboard (GET /trading/leaderboard): net trading result (realized PnL - fees) of every trader over the last
+// `days` days, from the fills of all their accounts. Only profiles with leaderboardPublic are listed; the caller always
+// gets their own position. Win rate = winning closes / (winning + losing closes); trades = closing fills.
+export async function getLeaderboard(userId: string, days = 15, limit = 50) {
+  const from = new Date(Date.now() - days * 86_400_000);
+  const rows = await prisma.$queryRaw<{ userId: string; net: string; wins: bigint; losses: bigint; volume: string; trades: bigint }[]>`
+    SELECT a."userId" AS "userId",
+           SUM(f."realizedPnl" - f.fee)::text AS net,
+           COUNT(*) FILTER (WHERE f."realizedPnl" > 0) AS wins,
+           COUNT(*) FILTER (WHERE f."realizedPnl" < 0) AS losses,
+           SUM(f.price * f.size)::text AS volume,
+           COUNT(*) FILTER (WHERE f."realizedPnl" <> 0) AS trades
+    FROM "Fill" f JOIN "TradingAccount" a ON a.id = f."accountId"
+    WHERE f."createdAt" >= ${from}
+    GROUP BY a."userId"`;
+  const users = await prisma.user.findMany({
+    where: { id: { in: rows.map((r) => r.userId) } },
+    select: { id: true, username: true, displayName: true, avatar: true, leaderboardPublic: true },
+  });
+  const byId = new Map(users.map((u) => [u.id, u]));
+  const ranked = rows
+    .map((r) => ({ ...r, user: byId.get(r.userId) }))
+    .filter((r) => r.user && (r.user.leaderboardPublic || r.userId === userId))
+    .sort((a, b) => toD(b.net).cmp(toD(a.net)))
+    .map((r, i) => {
+      const closes = Number(r.wins) + Number(r.losses);
+      return {
+        rank: i + 1,
+        userId: r.userId,
+        name: r.user!.username ?? r.user!.displayName ?? 'trader',
+        avatar: r.user!.avatar,
+        pnl: toD(r.net).toDecimalPlaces(2).toNumber(),
+        winRatePct: closes ? Math.round((Number(r.wins) / closes) * 10_000) / 100 : null,
+        volume: toD(r.volume ?? 0).toDecimalPlaces(2).toNumber(),
+        trades: Number(r.trades),
+        isPublic: r.user!.leaderboardPublic,
+      };
+    });
+  const strip = ({ userId: _id, isPublic: _p, ...row }: (typeof ranked)[number]) => row;
+  return {
+    period: { from: from.toISOString(), to: new Date().toISOString(), days },
+    // A private caller keeps their real rank in "you" but is never listed
+    rows: ranked.filter((r) => r.isPublic).slice(0, limit).map(strip),
+    you: (() => {
+      const me = ranked.find((r) => r.userId === userId);
+      return me ? strip(me) : null;
+    })(),
+  };
+}

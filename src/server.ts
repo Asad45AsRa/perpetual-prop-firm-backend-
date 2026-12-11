@@ -1,5 +1,5 @@
 import { buildApp } from './app';
-import { env, fixedLoginCode } from './config/env';
+import { env, fixedLoginCode, freeCheckout } from './config/env';
 import { logger } from './config/logger';
 import { prisma } from './config/prisma';
 import { runStartupRecovery, startJobs, stopJobs } from './jobs';
@@ -26,6 +26,7 @@ async function main() {
   await app.listen({ port: env.PORT, host: env.HOST });
   // B34: the code itself is never written to the log, only the fact that the testing shortcut is on
   if (fixedLoginCode) logger.warn('FIXED_LOGIN_CODE is ON: sign-in codes are NOT random (testing only, never in production)');
+  if (freeCheckout) logger.warn('FREE_CHECKOUT is ON: checkout creates accounts WITHOUT payment (testing only, never in production)');
 
   if (env.ENABLE_JOBS) {
     startJobs();
